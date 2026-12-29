@@ -214,7 +214,71 @@ def test_role_enforcement(client: TestClient):
 # --- Isolation & Full Review Flow ---
 
 
+def _assign_student_to_faculty(
+    client: TestClient,
+    student_reg_no: str,
+    faculty_reg_no: str = "FAC001",
+    lab_code: str = "CS301",
+    batch_name: str = "CSE-A",
+) -> dict:
+    """Ensure a lab, batch, faculty assignment, and student enrollment exist."""
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    users = client.get("/admin/users", headers=adm).json()
+    fac = next(u for u in users if u["reg_no"] == faculty_reg_no)
+    stu = next(u for u in users if u["reg_no"] == student_reg_no)
+
+    labs = client.get("/admin/labs", headers=adm).json()
+    lab = next((l for l in labs if l["code"] == lab_code), None)
+    if lab is None:
+        lab = client.post(
+            "/admin/labs",
+            headers=adm,
+            json={
+                "code": lab_code,
+                "name": f"Lab {lab_code}",
+                "branch": "CSE",
+                "year": "III",
+                "semester": "I",
+                "academic_year": "2026-27",
+            },
+        ).json()
+
+    batches = client.get("/admin/batches", headers=adm).json()
+    batch = next((b for b in batches if b["name"] == batch_name), None)
+    if batch is None:
+        batch = client.post(
+            "/admin/batches",
+            headers=adm,
+            json={
+                "name": batch_name,
+                "branch": "CSE",
+                "year": "III",
+                "semester": "I",
+                "academic_year": "2026-27",
+            },
+        ).json()
+
+    assignments = client.get(
+        f"/admin/assignments?faculty_id={fac['id']}&lab_id={lab['id']}&batch_id={batch['id']}",
+        headers=adm,
+    ).json()
+    if not assignments:
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": fac["id"], "lab_id": lab["id"], "batch_id": batch["id"]},
+        )
+
+    enrollment = client.post(
+        "/admin/enrollments",
+        headers=adm,
+        json={"student_id": stu["id"], "batch_id": batch["id"]},
+    ).json()
+    return {"lab": lab, "batch": batch, "faculty": fac, "student": stu, "enrollment": enrollment}
+
+
 def test_student_isolation_and_full_submission_flow(client: TestClient):
+    _assign_student_to_faculty(client, "24091A0501", "FAC001")
     fac = _auth_header(client, "FAC001", "faculty123")
     stu1 = _auth_header(client, "24091A0501", "student123")
     stu2 = _auth_header(client, "24091A0502", "student123")
@@ -376,6 +440,7 @@ def test_migration_backfills_existing_submissions(tmp_path):
 
 
 def test_record_pdf_blocking_and_success(client: TestClient):
+    _assign_student_to_faculty(client, "24091A0501", "FAC001")
     fac = _auth_header(client, "FAC001", "faculty123")
     stu = _auth_header(client, "24091A0501", "student123")
 
@@ -1007,3 +1072,237 @@ def test_migration_adds_admin_role_preserving_existing_users(tmp_path):
         rows = conn.execute("SELECT id, reg_no, role FROM users ORDER BY id").fetchall()
         assert rows == [(1, "FAC001", "faculty"), (2, "24091A0501", "student"), (3, "ADMIN001", "admin")]
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+# --- Backend Milestone 2B Tests: Student Enrollment & Faculty Access ---
+
+
+def test_admin_enrollments_crud_and_validation(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    users = client.get("/admin/users", headers=adm).json()
+    fac_id = next(u["id"] for u in users if u["role"] == "faculty")
+    stu_id = next(u["id"] for u in users if u["role"] == "student")
+    adm_id = next(u["id"] for u in users if u["role"] == "admin")
+
+    batch1 = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-A", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    batch2 = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-B", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+
+    # Non-admin blocked
+    assert client.get("/admin/enrollments").status_code in (401, 403)
+    for headers in (stu, fac):
+        assert client.get("/admin/enrollments", headers=headers).status_code == 403
+        assert (
+            client.post(
+                "/admin/enrollments",
+                headers=headers,
+                json={"student_id": stu_id, "batch_id": batch1["id"]},
+            ).status_code
+            == 403
+        )
+
+    # Invalid roles and missing references rejected
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": fac_id, "batch_id": batch1["id"]},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": adm_id, "batch_id": batch1["id"]},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": 99999, "batch_id": batch1["id"]},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": stu_id, "batch_id": 99999},
+        ).status_code
+        == 404
+    )
+
+    # Valid enrollment
+    enr_resp = client.post(
+        "/admin/enrollments",
+        headers=adm,
+        json={"student_id": stu_id, "batch_id": batch1["id"]},
+    )
+    assert enr_resp.status_code == 201, enr_resp.text
+    enr = enr_resp.json()
+    assert enr["student_reg_no"] == "24091A0501"
+    assert enr["batch_name"] == "CSE-A"
+    assert enr["is_active"] is True
+
+    # Duplicate enrollment rejected
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": stu_id, "batch_id": batch1["id"]},
+        ).status_code
+        == 400
+    )
+
+    # Batch with enrollment cannot be deleted (409)
+    assert client.delete(f"/admin/batches/{batch1['id']}", headers=adm).status_code == 409
+
+    # Filtering & update (move student to CSE-B and deactivate)
+    assert len(client.get(f"/admin/enrollments?batch_id={batch1['id']}", headers=adm).json()) == 1
+    upd = client.patch(
+        f"/admin/enrollments/{enr['id']}",
+        headers=adm,
+        json={"batch_id": batch2["id"], "is_active": False},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["batch_name"] == "CSE-B"
+    assert upd.json()["is_active"] is False
+    assert client.get("/admin/enrollments?active_only=true", headers=adm).json() == []
+
+    # Inactive batch cannot accept new enrollment
+    client.patch(f"/admin/batches/{batch1['id']}", headers=adm, json={"is_active": False})
+    assert (
+        client.post(
+            "/admin/enrollments",
+            headers=adm,
+            json={"student_id": stu_id, "batch_id": batch1["id"]},
+        ).status_code
+        == 400
+    )
+
+    # Delete enrollment then batch2 can be deleted
+    assert client.delete(f"/admin/enrollments/{enr['id']}", headers=adm).status_code == 204
+    assert client.delete(f"/admin/batches/{batch2['id']}", headers=adm).status_code == 204
+
+
+def test_faculty_cross_batch_isolation_and_record_pdf_access(client: TestClient):
+    # Create a second faculty user directly in test DB
+    session = client.test_session_local()
+    try:
+        fac2_user = User(
+            name="Faculty Two",
+            reg_no="FAC002",
+            password_hash=hash_password("faculty123"),
+            role="faculty",
+        )
+        session.add(fac2_user)
+        session.commit()
+    finally:
+        session.close()
+
+    # FAC001 -> CSE-A -> 24091A0501
+    info1 = _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    # FAC002 -> CSE-B -> 24091A0502
+    info2 = _assign_student_to_faculty(client, "24091A0502", "FAC002", lab_code="CS301", batch_name="CSE-B")
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac1 = _auth_header(client, "FAC001", "faculty123")
+    fac2 = _auth_header(client, "FAC002", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    exps = client.get("/experiments", headers=stu1).json()
+    exp_id = exps[0]["id"]
+    client.patch(f"/experiments/{exp_id}", headers=fac1, json={"experiment_date": "2026-07-02"})
+
+    # Both students submit Exp 1
+    sub1 = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu1,
+        json={"code": "print('S1')", "result": "Student 1 done."},
+    ).json()
+    sub2 = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu2,
+        json={"code": "print('S2')", "result": "Student 2 done."},
+    ).json()
+
+    # Each faculty sees submission_count == 1 (only their own batch)
+    assert client.get("/experiments", headers=fac1).json()[0]["submission_count"] == 1
+    assert client.get("/experiments", headers=fac2).json()[0]["submission_count"] == 1
+
+    # Each faculty lists only their own batch's submission
+    f1_subs = client.get("/submissions", headers=fac1).json()
+    f2_subs = client.get("/submissions", headers=fac2).json()
+    assert [s["student_reg_no"] for s in f1_subs] == ["24091A0501"]
+    assert [s["student_reg_no"] for s in f2_subs] == ["24091A0502"]
+
+    # Cross-batch review blocked (403)
+    assert (
+        client.patch(
+            f"/submissions/{sub2['id']}/review",
+            headers=fac1,
+            json={"status": "approved", "comment": "wrong batch"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch(
+            f"/submissions/{sub1['id']}/review",
+            headers=fac2,
+            json={"status": "approved", "comment": "wrong batch"},
+        ).status_code
+        == 403
+    )
+
+    # Cross-batch version history blocked (403 on submission, scoped list on experiment)
+    assert client.get(f"/submissions/{sub2['id']}/versions", headers=fac1).status_code == 403
+    f1_exp_vers = client.get(f"/experiments/{exp_id}/versions", headers=fac1).json()
+    assert {v["student_reg_no"] for v in f1_exp_vers} == {"24091A0501"}
+
+    # Students cannot view each other's submissions or versions
+    assert client.get(f"/experiments/{exp_id}", headers=stu1).json()["my_submission"]["id"] == sub1["id"]
+    assert client.get(f"/submissions/{sub2['id']}/versions", headers=stu1).status_code == 403
+
+    # Assigned faculty approves Student 1
+    assert (
+        client.patch(
+            f"/submissions/{sub1['id']}/review",
+            headers=fac1,
+            json={"status": "approved", "comment": "Approved"},
+        ).status_code
+        == 200
+    )
+
+    # Record PDF access: self allowed, assigned faculty allowed, other faculty/student/admin blocked
+    stu1_id = info1["student"]["id"]
+    stu2_id = info2["student"]["id"]
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=stu1).status_code == 200
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=fac1).status_code == 200
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=fac2).status_code == 403
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=stu2).status_code == 403
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=adm).status_code == 403
+    assert client.get(f"/students/{stu2_id}/record/pdf", headers=fac1).status_code == 403
+    assert client.get("/students/99999/record/pdf", headers=fac1).status_code == 404
+
+    # Deactivating enrollment immediately revokes faculty access
+    client.patch(
+        f"/admin/enrollments/{info1['enrollment']['id']}",
+        headers=adm,
+        json={"is_active": False},
+    )
+    assert client.get("/submissions", headers=fac1).json() == []
+    assert client.get(f"/students/{stu1_id}/record/pdf", headers=fac1).status_code == 403

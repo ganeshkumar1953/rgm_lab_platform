@@ -306,3 +306,65 @@ Request size limits:
   - `400 Bad Request` — student has 0 approved experiments
   - `400 Bad Request` — one or more approved experiments are missing `experiment_date`
   - `403 Forbidden` — faculty users
+
+### `GET /students/{student_id}/record/pdf`
+- **Role:** `student` (own `student_id` only) or assigned `faculty` only (student must be actively enrolled in an active batch assigned to that faculty member for an active lab).
+- **Request:** None
+- **Response (`200 OK`):** Binary PDF (`Content-Type: application/pdf`, `Content-Disposition: attachment; filename="lab_record_<reg_no>.pdf"`).
+- **Errors:**
+  - `400 Bad Request` — student has 0 approved experiments or missing `experiment_date`
+  - `403 Forbidden` — student requesting another student's record, faculty not assigned to the student's batch, or admin users
+  - `404 Not Found` — student does not exist
+
+---
+
+## Admin & Classroom Management
+
+All `/admin/*` endpoints require an authenticated user with role `admin`. Non-admin users receive `403 Forbidden`.
+
+### `GET /admin/users`
+- **Role:** `admin` only
+- **Query Params:** `role` (optional: `admin`, `faculty`, or `student`)
+- **Response (`200 OK`):** Array of `UserOut` objects (`id`, `name`, `reg_no`, `role`).
+
+### Labs
+
+- `POST /admin/labs` (`201 Created`): body `{ code, name, branch, year, semester, academic_year }` → `LabOut`. `code` is normalized to uppercase; duplicate code returns `400`.
+- `GET /admin/labs` (`200 OK`): optional `?active_only=true|false` → array of `LabOut`.
+- `GET /admin/labs/{lab_id}` (`200 OK`): → `LabOut` (`404` if missing).
+- `PATCH /admin/labs/{lab_id}` (`200 OK`): partial body `{ code?, name?, branch?, year?, semester?, academic_year?, is_active? }` → `LabOut`.
+- `DELETE /admin/labs/{lab_id}` (`204 No Content`): `409 Conflict` if referenced by faculty assignments.
+
+### Batches / Sections
+
+- `POST /admin/batches` (`201 Created`): body `{ name, branch, year, semester, academic_year }` → `BatchOut`. Duplicate `(name, academic_year)` returns `400`.
+- `GET /admin/batches` (`200 OK`): optional `?active_only=true|false` → array of `BatchOut`.
+- `GET /admin/batches/{batch_id}` (`200 OK`): → `BatchOut` (`404` if missing).
+- `PATCH /admin/batches/{batch_id}` (`200 OK`): partial body `{ name?, branch?, year?, semester?, academic_year?, is_active? }` → `BatchOut`.
+- `DELETE /admin/batches/{batch_id}` (`204 No Content`): `409 Conflict` if referenced by faculty assignments or student enrollments.
+
+### Faculty Assignments
+
+- `POST /admin/assignments` (`201 Created`): body `{ faculty_id, lab_id, batch_id }` → `FacultyAssignmentOut`. Requires valid `faculty` user and active lab/batch (`400`/`404`); duplicate returns `400`.
+- `GET /admin/assignments` (`200 OK`): optional `?faculty_id=&lab_id=&batch_id=&active_only=` → array of `FacultyAssignmentOut`.
+- `PATCH /admin/assignments/{assignment_id}` (`200 OK`): partial body `{ faculty_id?, lab_id?, batch_id?, is_active? }` → `FacultyAssignmentOut`.
+- `DELETE /admin/assignments/{assignment_id}` (`204 No Content`).
+
+### Student Enrollments
+
+- `POST /admin/enrollments` (`201 Created`): body `{ student_id, batch_id }` → `StudentEnrollmentOut`. Requires valid `student` user and active batch (`400`/`404`); duplicate `(student_id, batch_id)` returns `400`.
+- `GET /admin/enrollments` (`200 OK`): optional `?student_id=&batch_id=&active_only=` → array of `StudentEnrollmentOut`.
+- `PATCH /admin/enrollments/{enrollment_id}` (`200 OK`): partial body `{ batch_id?, is_active? }` → `StudentEnrollmentOut`.
+- `DELETE /admin/enrollments/{enrollment_id}` (`204 No Content`).
+
+---
+
+## Faculty Scoping Rules
+
+Faculty access to student data is restricted to students who are **actively enrolled** in an **active batch** linked to an **active faculty assignment** (with an **active lab**) for that faculty member:
+- `GET /experiments` — `submission_count` counts only assigned students.
+- `GET /submissions` — returns only submissions from assigned students.
+- `PATCH /submissions/{submission_id}/review` — returns `403` for unassigned students.
+- `GET /experiments/{experiment_id}/versions` — returns only versions from assigned students.
+- `GET /submissions/{submission_id}/versions` — returns `403` for unassigned students.
+- `GET /students/{student_id}/record/pdf` — returns `403` for unassigned students.

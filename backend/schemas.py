@@ -277,3 +277,31 @@ class FacultyAssignmentOut(BaseModel):
     academic_year: str
     is_active: bool
     assigned_at: datetime
+
+
+class StudentEnrollmentCreate(BaseModel):
+    """Payload for POST /admin/enrollments (admin only)."""
+
+    student_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+
+
+class StudentEnrollmentUpdate(BaseModel):
+    """Payload for PATCH /admin/enrollments/{enrollment_id} (admin only)."""
+
+    batch_id: Optional[int] = Field(None, ge=1)
+    is_active: Optional[bool] = None
+
+
+class StudentEnrollmentOut(BaseModel):
+    """Enriched student enrollment representation."""
+
+    id: int
+    student_id: int
+    student_name: str
+    student_reg_no: str
+    batch_id: int
+    batch_name: str
+    academic_year: str
+    is_active: bool
+    enrolled_at: datetime

@@ -93,6 +93,21 @@ class FacultyAssignment(Base):
     assigned_at = Column(DateTime, nullable=False, default=utc_now)
 
 
+class StudentEnrollment(Base):
+    """Maps a student user to a batch/section."""
+
+    __tablename__ = "student_enrollments"
+    __table_args__ = (
+        UniqueConstraint("student_id", "batch_id", name="uq_student_batch"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False, index=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    enrolled_at = Column(DateTime, nullable=False, default=utc_now)
+
+
 class Experiment(Base):
     """Lab experiment created by faculty."""
 

@@ -25,6 +25,7 @@ from models import (
     Experiment,
     FacultyAssignment,
     Lab,
+    StudentEnrollment,
     Submission,
     SubmissionVersion,
     User,
@@ -54,6 +55,9 @@ from schemas import (
     LoginRequest,
     RunCodeRequest,
     RunCodeResponse,
+    StudentEnrollmentCreate,
+    StudentEnrollmentOut,
+    StudentEnrollmentUpdate,
     SubmissionCreate,
     SubmissionOut,
     SubmissionReviewRequest,
@@ -242,6 +246,26 @@ def _to_submission_out(sub: Submission) -> SubmissionOut:
     )
 
 
+def _get_faculty_student_ids(db: Session, faculty_id: int) -> set[int]:
+    """Return student IDs actively enrolled in active batches assigned to this faculty."""
+    rows = (
+        db.query(StudentEnrollment.student_id)
+        .join(Batch, StudentEnrollment.batch_id == Batch.id)
+        .join(FacultyAssignment, FacultyAssignment.batch_id == Batch.id)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .filter(
+            FacultyAssignment.faculty_id == faculty_id,
+            FacultyAssignment.is_active.is_(True),
+            StudentEnrollment.is_active.is_(True),
+            Batch.is_active.is_(True),
+            Lab.is_active.is_(True),
+        )
+        .distinct()
+        .all()
+    )
+    return {row[0] for row in rows}
+
+
 # --- Authentication ---
 
 # Track failed login attempts per reg_no in memory (5 failures -> 5 min lock)
@@ -379,12 +403,19 @@ def list_experiments(
                 )
             )
     else:
+        allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
         for exp in experiments:
-            count = (
-                db.query(Submission)
-                .filter(Submission.experiment_id == exp.id)
-                .count()
-            )
+            if not allowed_student_ids:
+                count = 0
+            else:
+                count = (
+                    db.query(Submission)
+                    .filter(
+                        Submission.experiment_id == exp.id,
+                        Submission.student_id.in_(allowed_student_ids),
+                    )
+                    .count()
+                )
             items.append(
                 ExperimentSummaryOut(
                     id=exp.id,
@@ -624,11 +655,16 @@ def list_submissions(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """List student submissions for faculty review."""
+    """List student submissions from the faculty member's assigned batches."""
+    allowed_student_ids = _get_faculty_student_ids(db, faculty.id)
+    if not allowed_student_ids:
+        return []
+
     query = (
         db.query(Submission, Experiment, User)
         .join(Experiment, Submission.experiment_id == Experiment.id)
         .join(User, Submission.student_id == User.id)
+        .filter(Submission.student_id.in_(allowed_student_ids))
     )
     if experiment_id is not None:
         query = query.filter(Submission.experiment_id == experiment_id)
@@ -670,6 +706,11 @@ def review_submission(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found",
+        )
+    if sub.student_id not in _get_faculty_student_ids(db, faculty.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only review submissions from students in your assigned batches",
         )
 
     now = utc_now()
@@ -764,6 +805,16 @@ def list_experiment_versions(
     )
     if current_user.role == "student":
         query = query.filter(SubmissionVersion.student_id == current_user.id)
+    elif current_user.role == "faculty":
+        allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
+        if not allowed_student_ids:
+            return []
+        query = query.filter(SubmissionVersion.student_id.in_(allowed_student_ids))
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Student or faculty access required",
+        )
 
     rows = query.order_by(
         SubmissionVersion.student_id.asc(),
@@ -781,7 +832,7 @@ def list_submission_versions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """List all saved versions of one submission (students: own only; faculty: all)."""
+    """List all saved versions of one submission (students: own only; faculty: assigned batches)."""
     sub = db.query(Submission).filter(Submission.id == submission_id).first()
     if sub is None:
         raise HTTPException(
@@ -792,6 +843,19 @@ def list_submission_versions(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only view versions of your own submissions",
+        )
+    if (
+        current_user.role == "faculty"
+        and sub.student_id not in _get_faculty_student_ids(db, current_user.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only view versions from students in your assigned batches",
+        )
+    if current_user.role not in ("student", "faculty"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Student or faculty access required",
         )
 
     rows = (
@@ -808,12 +872,8 @@ def list_submission_versions(
 # --- Record PDF (Milestone 4) ---
 
 
-@app.get("/record/pdf")
-def download_record_pdf(
-    student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
-    """Generate and return the student's A4 lab record PDF (front pages + approved experiments)."""
+def _build_student_record_pdf_response(student: User, db: Session) -> Response:
+    """Build and return the A4 lab record PDF response for a specific student."""
     rows = (
         db.query(Submission, Experiment)
         .join(Experiment, Submission.experiment_id == Experiment.id)
@@ -883,6 +943,50 @@ def download_record_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/record/pdf")
+def download_record_pdf(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Generate and return the logged-in student's A4 lab record PDF."""
+    return _build_student_record_pdf_response(student, db)
+
+
+@app.get("/students/{student_id}/record/pdf")
+def download_student_record_pdf(
+    student_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Download a student's record PDF (self for student, assigned faculty only)."""
+    target = db.query(User).filter(User.id == student_id, User.role == "student").first()
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student not found",
+        )
+
+    if current_user.role == "student":
+        if current_user.id != target.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only download your own record",
+            )
+    elif current_user.role == "faculty":
+        if target.id not in _get_faculty_student_ids(db, current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only access records for students in your assigned batches",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Student or faculty access required",
+        )
+
+    return _build_student_record_pdf_response(target, db)
 
 
 # --- Admin & Classroom Management (Milestone 2A) ---
@@ -1174,10 +1278,14 @@ def admin_delete_batch(
         db.query(FacultyAssignment).filter(FacultyAssignment.batch_id == batch.id).first()
         is not None
     )
-    if has_assignments:
+    has_enrollments = (
+        db.query(StudentEnrollment).filter(StudentEnrollment.batch_id == batch.id).first()
+        is not None
+    )
+    if has_assignments or has_enrollments:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete batch with existing faculty assignments. Deactivate it instead.",
+            detail="Cannot delete batch with existing assignments or student enrollments. Deactivate it instead.",
         )
 
     db.delete(batch)
@@ -1378,5 +1486,183 @@ def admin_delete_assignment(
             detail="Faculty assignment not found",
         )
     db.delete(assignment)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# Student Enrollments CRUD
+
+
+def _to_enrollment_out(
+    enrollment: StudentEnrollment,
+    student: User,
+    batch: Batch,
+) -> StudentEnrollmentOut:
+    return StudentEnrollmentOut(
+        id=enrollment.id,
+        student_id=enrollment.student_id,
+        student_name=student.name,
+        student_reg_no=student.reg_no,
+        batch_id=enrollment.batch_id,
+        batch_name=batch.name,
+        academic_year=batch.academic_year,
+        is_active=enrollment.is_active,
+        enrolled_at=enrollment.enrolled_at,
+    )
+
+
+def _validate_enrollment_refs(
+    db: Session,
+    student_id: int,
+    batch_id: int,
+) -> tuple[User, Batch]:
+    student = db.query(User).filter(User.id == student_id).first()
+    if student is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student user not found",
+        )
+    if student.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enrolled user must have the student role",
+        )
+
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+    if not batch.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot enroll a student in an inactive batch",
+        )
+
+    return student, batch
+
+
+@app.post(
+    "/admin/enrollments",
+    response_model=StudentEnrollmentOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_enrollment(
+    payload: StudentEnrollmentCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Enroll a student in a batch/section (admin only)."""
+    student, batch = _validate_enrollment_refs(db, payload.student_id, payload.batch_id)
+    existing = (
+        db.query(StudentEnrollment)
+        .filter(
+            StudentEnrollment.student_id == student.id,
+            StudentEnrollment.batch_id == batch.id,
+        )
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student is already enrolled in this batch",
+        )
+
+    enrollment = StudentEnrollment(student_id=student.id, batch_id=batch.id)
+    db.add(enrollment)
+    db.commit()
+    db.refresh(enrollment)
+    return _to_enrollment_out(enrollment, student, batch)
+
+
+@app.get("/admin/enrollments", response_model=list[StudentEnrollmentOut])
+def admin_list_enrollments(
+    student_id: Optional[int] = Query(default=None),
+    batch_id: Optional[int] = Query(default=None),
+    active_only: bool = Query(default=False),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List student enrollments with optional filters (admin only)."""
+    query = (
+        db.query(StudentEnrollment, User, Batch)
+        .join(User, StudentEnrollment.student_id == User.id)
+        .join(Batch, StudentEnrollment.batch_id == Batch.id)
+    )
+    if student_id is not None:
+        query = query.filter(StudentEnrollment.student_id == student_id)
+    if batch_id is not None:
+        query = query.filter(StudentEnrollment.batch_id == batch_id)
+    if active_only:
+        query = query.filter(StudentEnrollment.is_active.is_(True))
+
+    rows = query.order_by(StudentEnrollment.enrolled_at.desc()).all()
+    return [_to_enrollment_out(e, s, b) for e, s, b in rows]
+
+
+@app.patch("/admin/enrollments/{enrollment_id}", response_model=StudentEnrollmentOut)
+def admin_update_enrollment(
+    enrollment_id: int,
+    payload: StudentEnrollmentUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Update a student enrollment's batch or active status (admin only)."""
+    enrollment = (
+        db.query(StudentEnrollment)
+        .filter(StudentEnrollment.id == enrollment_id)
+        .first()
+    )
+    if enrollment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student enrollment not found",
+        )
+
+    new_batch_id = (
+        payload.batch_id if payload.batch_id is not None else enrollment.batch_id
+    )
+    student, batch = _validate_enrollment_refs(db, enrollment.student_id, new_batch_id)
+
+    conflict = (
+        db.query(StudentEnrollment)
+        .filter(
+            StudentEnrollment.student_id == enrollment.student_id,
+            StudentEnrollment.batch_id == new_batch_id,
+            StudentEnrollment.id != enrollment.id,
+        )
+        .first()
+    )
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student is already enrolled in this batch",
+        )
+
+    enrollment.batch_id = new_batch_id
+    if payload.is_active is not None:
+        enrollment.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(enrollment)
+    return _to_enrollment_out(enrollment, student, batch)
+
+
+@app.delete("/admin/enrollments/{enrollment_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_enrollment(
+    enrollment_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Remove a student enrollment (admin only)."""
+    enrollment = (
+        db.query(StudentEnrollment)
+        .filter(StudentEnrollment.id == enrollment_id)
+        .first()
+    )
+    if enrollment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student enrollment not found",
+        )
+    db.delete(enrollment)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
