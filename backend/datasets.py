@@ -166,6 +166,7 @@ def save_dataset_bytes(owner_id: int, file_ext: str, content: bytes) -> tuple[st
     if dest.parent != target_dir:
         raise ValueError("Invalid storage path.")
     dest.write_bytes(content)
+    dest.chmod(0o644)
 
     digest = hashlib.sha256(content).hexdigest()
     return f"{owner_subdir}/{stored_name}", digest

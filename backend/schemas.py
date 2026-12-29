@@ -44,6 +44,7 @@ class RunCodeRequest(BaseModel):
 
     language: Literal["python"]
     code: str = Field(..., max_length=MAX_CODE_CHARS)
+    dataset_ids: list[int] = Field(default_factory=list, max_length=20)
 
 
 class RunCodeResponse(BaseModel):
@@ -171,6 +172,7 @@ class SubmissionCreate(BaseModel):
 
     code: str = Field(..., min_length=1, max_length=MAX_CODE_CHARS)
     result: str = Field(..., min_length=1, max_length=MAX_RESULT_CHARS)
+    dataset_ids: list[int] = Field(default_factory=list, max_length=20)
 
 
 class SubmissionReviewRequest(BaseModel):

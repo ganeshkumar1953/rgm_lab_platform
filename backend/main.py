@@ -24,6 +24,7 @@ from database import Base, SessionLocal, engine, get_db
 from datasets import (
     build_dataset_preview,
     delete_dataset_file,
+    get_dataset_mount_spec,
     resolve_dataset_path,
     save_dataset_bytes,
     validate_dataset_content,
@@ -462,14 +463,84 @@ def get_me(current_user: User = Depends(get_current_user)):
 # --- Code Runner ---
 
 
+def _resolve_dataset_mounts(
+    db: Session,
+    user: User,
+    dataset_ids: list[int],
+    experiment_id: Optional[int] = None,
+) -> list[str]:
+    """Validate requested dataset IDs and build read-only Docker mount specs."""
+    if not dataset_ids:
+        return []
+
+    mounts: list[str] = []
+    seen_ids: set[int] = set()
+    seen_filenames: set[str] = set()
+
+    for ds_id in dataset_ids:
+        if ds_id < 1:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Dataset IDs must be positive integers.",
+            )
+        if ds_id in seen_ids:
+            continue
+        seen_ids.add(ds_id)
+
+        ds, owner = _get_dataset_or_404(db, ds_id)
+        if not _can_read_dataset(db, user, ds, owner):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"You do not have permission to access dataset {ds_id}.",
+            )
+        if (
+            experiment_id is not None
+            and ds.scope == "experiment"
+            and ds.experiment_id != experiment_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Dataset {ds_id} belongs to a different experiment.",
+            )
+
+        try:
+            host_path, mount_arg = get_dataset_mount_spec(
+                ds.stored_rel_path, ds.original_filename
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        if not host_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Dataset {ds_id} file is missing from storage.",
+            )
+
+        target_name = mount_arg.rsplit(":/datasets/", 1)[1][:-3]
+        if target_name in seen_filenames:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate dataset filename '{target_name}' cannot be mounted in the same run.",
+            )
+        seen_filenames.add(target_name)
+        mounts.append(mount_arg)
+
+    return mounts
+
+
 @app.post("/run", response_model=RunCodeResponse)
 def run_code(
     payload: RunCodeRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """Run Python code inside the isolated Docker sandbox (15s timeout)."""
+    dataset_mounts = _resolve_dataset_mounts(db, current_user, payload.dataset_ids)
     try:
-        result = run_python_code(payload.code)
+        result = run_python_code(payload.code, dataset_mounts=dataset_mounts)
     except SandboxUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1113,9 +1184,13 @@ def submit_experiment(
             detail="You can only submit to experiments in your enrolled batches",
         )
 
+    dataset_mounts = _resolve_dataset_mounts(
+        db, student, payload.dataset_ids, experiment_id=exp.id
+    )
+
     # Backend executes the code itself in Docker; abort with 503 if unavailable
     try:
-        run_result = run_python_code(payload.code)
+        run_result = run_python_code(payload.code, dataset_mounts=dataset_mounts)
     except SandboxUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

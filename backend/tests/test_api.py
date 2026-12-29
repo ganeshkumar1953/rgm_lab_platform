@@ -2244,3 +2244,141 @@ def test_dataset_crud_preview_download_mount_and_permissions(client: TestClient,
     assert client.delete(f"/datasets/{s1_exp_ds_id}", headers=stu1).status_code == 204
     assert not host_path.exists()
     assert client.get(f"/datasets/{s1_exp_ds_id}/preview", headers=stu1).status_code == 404
+
+
+# --- Backend Milestone 2H Tests: Dataset Execution Integration ---
+
+
+def test_runner_rejects_unsafe_dataset_mount_args(tmp_path, monkeypatch):
+    import runner
+
+    datasets_dir = tmp_path / "datasets"
+    datasets_dir.mkdir()
+    monkeypatch.setenv("DATASETS_DIR", str(datasets_dir))
+
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    inside_file = datasets_dir / "ok.csv"
+    inside_file.write_text("a\n1\n", encoding="utf-8")
+
+    # Outside DATASETS_DIR rejected
+    with pytest.raises(ValueError, match="DATASETS_DIR"):
+        runner._validate_dataset_mount_arg(f"{outside_file}:/datasets/secret.txt:ro")
+
+    # Writable (:rw) rejected
+    with pytest.raises(ValueError, match="read-only"):
+        runner._validate_dataset_mount_arg(f"{inside_file}:/datasets/ok.csv:rw")
+
+    # Path traversal in container target rejected
+    with pytest.raises(ValueError):
+        runner._validate_dataset_mount_arg(f"{inside_file}:/datasets/../ok.csv:ro")
+
+
+def test_dataset_execution_mounts_permissions_and_cleanup(client: TestClient, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATASETS_DIR", str(tmp_path / "datasets"))
+
+    info_a = _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    info_b = _assign_student_to_faculty(client, "24091A0502", "FAC001", lab_code="CS301", batch_name="CSE-B")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    exps = client.get("/experiments", headers=adm).json()
+    exp1_id, exp2_id = exps[0]["id"], exps[1]["id"]
+    _scope_experiment(client, exp1_id, info_a["lab"]["id"], info_a["batch"]["id"])
+    _scope_experiment(client, exp2_id, info_b["lab"]["id"], info_b["batch"]["id"])
+
+    # Faculty uploads train.csv to Exp 1 (CSE-A) and other.csv to Exp 2 (CSE-B)
+    ds_exp1 = client.post(
+        "/datasets",
+        headers=fac,
+        data={"experiment_id": str(exp1_id)},
+        files={"file": ("train.csv", b"x,y\n1,10\n2,20\n", "text/csv")},
+    ).json()
+    ds_exp2 = client.post(
+        "/datasets",
+        headers=fac,
+        data={"experiment_id": str(exp2_id)},
+        files={"file": ("other.csv", b"x\n9\n", "text/csv")},
+    ).json()
+
+    # Stu1 uploads personal meta.json and a colliding personal train.csv
+    ds_p_json = client.post(
+        "/datasets",
+        headers=stu1,
+        files={"file": ("meta.json", b'{"scale": 3}', "application/json")},
+    ).json()
+    ds_p_dup = client.post(
+        "/datasets",
+        headers=stu1,
+        files={"file": ("train.csv", b"x\n1\n", "text/csv")},
+    ).json()
+
+    # Stu2 uploads private personal.csv
+    ds_s2 = client.post(
+        "/datasets",
+        headers=stu2,
+        files={"file": ("secret.csv", b"k\n1\n", "text/csv")},
+    ).json()
+
+    # 1. Missing dataset -> 404; unauthorized/cross-batch dataset -> 403; duplicate filename -> 400
+    assert client.post("/run", headers=stu1, json={"language": "python", "code": "print(1)", "dataset_ids": [99999]}).status_code == 404
+    assert client.post("/run", headers=stu1, json={"language": "python", "code": "print(1)", "dataset_ids": [ds_s2["id"]]}).status_code == 403
+    assert client.post("/run", headers=stu1, json={"language": "python", "code": "print(1)", "dataset_ids": [ds_exp2["id"]]}).status_code == 403
+    assert client.post("/run", headers=stu1, json={"language": "python", "code": "print(1)", "dataset_ids": [ds_exp1["id"], ds_p_dup["id"]]}).status_code == 400
+
+    # Submitting Exp 1 with a dataset from Exp 2 (even if student were enrolled in both) is blocked
+    _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-B")
+    assert (
+        client.post(
+            f"/experiments/{exp1_id}/submit",
+            headers=stu1,
+            json={"code": "print(1)", "result": "ok", "dataset_ids": [ds_exp2["id"]]},
+        ).status_code
+        == 403
+    )
+
+    # 2. Valid multiple-dataset mount on /run: readable, read-only, host storage hidden
+    code = (
+        "import json, os\n"
+        "import pandas as pd\n"
+        "df = pd.read_csv('/datasets/train.csv')\n"
+        "meta = json.load(open('/datasets/meta.json'))\n"
+        "print('SUM_Y=' + str(int(df['y'].sum()) * meta['scale']))\n"
+        "print('LIST=' + ','.join(sorted(os.listdir('/datasets'))))\n"
+        "try:\n"
+        "    open('/datasets/train.csv', 'a').write('x')\n"
+        "    print('WRITABLE')\n"
+        "except OSError:\n"
+        "    print('READONLY')\n"
+    )
+    run_resp = client.post(
+        "/run",
+        headers=stu1,
+        json={"language": "python", "code": code, "dataset_ids": [ds_exp1["id"], ds_p_json["id"]]},
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    run_data = run_resp.json()
+    assert run_data["exit_code"] == 0, run_data["stderr"]
+    assert "SUM_Y=90" in run_data["stdout"]
+    assert "LIST=meta.json,train.csv" in run_data["stdout"]
+    assert "READONLY" in run_data["stdout"] and "WRITABLE" not in run_data["stdout"]
+
+    # 3. Valid mount on /experiments/{id}/submit
+    sub_resp = client.post(
+        f"/experiments/{exp1_id}/submit",
+        headers=stu1,
+        json={"code": code, "result": "Verified with mounted datasets.", "dataset_ids": [ds_exp1["id"], ds_p_json["id"]]},
+    )
+    assert sub_resp.status_code == 200, sub_resp.text
+    assert sub_resp.json()["exit_code"] == 0
+    assert "SUM_Y=90" in sub_resp.json()["output"]
+
+    # 4. Container cleanup: no leftover lab-run-* containers
+    leftover = subprocess.check_output(
+        ["docker", "ps", "-a", "--filter", "name=lab-run-", "--format", "{{.Names}}"],
+        text=True,
+    ).strip()
+    assert leftover == "", f"Leftover sandbox containers: {leftover}"

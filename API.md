@@ -70,13 +70,15 @@ Request size limits:
 ## Code Runner
 
 ### `POST /run`
-- **Role:** Any authenticated user (`student` or `faculty`)
+- **Role:** Any authenticated user (`admin`, `faculty`, or `student`)
 - **Notes:** Executes Python code in the isolated Docker image `rgm-lab-python:3.13` (`numpy`, `pandas`, `matplotlib` headless `Agg`, `seaborn`, `scikit-learn`, `scipy`; no network, `512 MB` memory, `1` CPU, `64` PIDs, `15s` timeout, non-root `65534:65534`, read-only root & `/code` mount, `64 MB` `noexec,nosuid` `/tmp` tmpfs). `stdout` and `stderr` are streamed and capped at `100 KB` each (with `\n... (output truncated at 100 KB)` appended when truncated). Max `3` concurrent runs; abandoned `lab-run-*` containers are cleaned up on startup.
+- **Optional Datasets:** Pass `dataset_ids` (up to `20` IDs) to mount authorized personal or experiment datasets read-only at `/datasets/<original_filename>` inside the container. Duplicate filenames in the same run are rejected (`400`).
 - **Request:**
   ```json
   {
     "language": "python",
-    "code": "print('hello')"
+    "code": "import pandas as pd\nprint(len(pd.read_csv('/datasets/data.csv')))",
+    "dataset_ids": [1]
   }
   ```
 - **Response (`200 OK`):**
@@ -89,7 +91,10 @@ Request size limits:
   ```
   - On timeout: `exit_code` is `124` and `stderr` includes `Execution timed out after 15 seconds.`
 - **Errors:**
-  - `422 Unprocessable Content` — unsupported language or `code` exceeds `100,000` characters
+  - `400 Bad Request` — duplicate dataset filename in the same run
+  - `403 Forbidden` — unauthorized dataset ID
+  - `404 Not Found` — dataset ID does not exist or file missing
+  - `422 Unprocessable Content` — unsupported language, >20 dataset IDs, invalid dataset ID, or `code` exceeds `100,000` characters
   - `503 Service Unavailable` — Docker is not installed, not running, or unreachable (never falls back to host execution)
 
 ---
@@ -232,12 +237,13 @@ Request size limits:
 
 ### `POST /experiments/{experiment_id}/submit`
 - **Role:** `student` only
-- **Notes:** Runs `code` on the server (via Docker sandbox), stores server-captured `output`/`stderr`/`exit_code`, `result`, and timestamp. Resubmitting updates the student's existing row and resets `status` to `"submitted"`, clearing `faculty_comment` and `reviewed_at`.
+- **Notes:** Runs `code` on the server (via Docker sandbox), stores server-captured `output`/`stderr`/`exit_code`, `result`, and timestamp. Optional `dataset_ids` (up to `20`) mount authorized personal datasets or datasets belonging to `experiment_id` read-only at `/datasets/<original_filename>`. Resubmitting updates the student's existing row and resets `status` to `"submitted"`, clearing `faculty_comment` and `reviewed_at`.
 - **Request:**
   ```json
   {
     "code": "print('hello')",
-    "result": "Program printed hello successfully."
+    "result": "Program printed hello successfully.",
+    "dataset_ids": []
   }
   ```
 - **Response (`200 OK`):**

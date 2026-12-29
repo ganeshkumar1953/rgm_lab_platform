@@ -25,6 +25,9 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
+from typing import Optional
+
+from datasets import get_datasets_dir, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -185,11 +188,41 @@ def cleanup_abandoned_containers() -> int:
     return removed
 
 
-def run_python_code(code: str) -> dict:
+def _validate_dataset_mount_arg(mount_arg: str) -> str:
+    """Defense-in-depth check ensuring a Docker mount stays inside DATASETS_DIR and is read-only."""
+    if not mount_arg.endswith(":/datasets/" + mount_arg.rsplit(":/datasets/", 1)[-1]):
+        raise ValueError("Invalid dataset mount specification.")
+    host_str, rest = mount_arg.rsplit(":/datasets/", 1)
+    if not rest.endswith(":ro"):
+        raise ValueError("Dataset mounts must be read-only (:ro).")
+    container_name = rest[:-3]
+    if not container_name or "/" in container_name or "\\" in container_name or ".." in container_name:
+        raise ValueError("Invalid container dataset filename.")
+    safe_name = sanitize_filename(container_name)
+    if safe_name != container_name:
+        raise ValueError("Unsafe container dataset filename.")
+
+    datasets_root = get_datasets_dir().resolve()
+    host_path = Path(host_str).resolve()
+    if datasets_root not in host_path.parents:
+        raise ValueError("Dataset mount path escapes DATASETS_DIR.")
+    if not host_path.exists() or not host_path.is_file():
+        raise ValueError("Dataset file does not exist.")
+    return f"{host_path}:/datasets/{safe_name}:ro"
+
+
+def run_python_code(
+    code: str,
+    dataset_mounts: Optional[list[str]] = None,
+) -> dict:
     """Execute Python code inside an isolated Docker container (no host fallback).
 
     Raises SandboxUnavailableError if Docker is unavailable.
     """
+    validated_mounts = [
+        _validate_dataset_mount_arg(m) for m in (dataset_mounts or [])
+    ]
+
     # Detect Docker availability before queuing/starting execution
     check_docker_available()
 
@@ -202,6 +235,13 @@ def run_python_code(code: str) -> dict:
             script_path.write_text(code, encoding="utf-8")
             # Ensure non-root container user can read the mounted script
             script_path.chmod(0o644)
+
+            volume_args = [
+                "--volume",
+                f"{Path(temp_dir).resolve()}:/code:ro",
+            ]
+            for mount_arg in validated_mounts:
+                volume_args.extend(["--volume", mount_arg])
 
             docker_cmd = [
                 "docker",
@@ -228,8 +268,7 @@ def run_python_code(code: str) -> dict:
                 "ALL",
                 "--security-opt",
                 "no-new-privileges",
-                "--volume",
-                f"{Path(temp_dir).resolve()}:/code:ro",
+                *volume_args,
                 "--workdir",
                 "/code",
                 "-e",
