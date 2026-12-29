@@ -419,7 +419,7 @@ def review_submission(
     return _to_submission_out(sub)
 
 
-# --- Record PDF (Milestone 4, Stage 1) ---
+# --- Record PDF (Milestone 4) ---
 
 
 @app.get("/record/pdf")
@@ -427,7 +427,7 @@ def download_record_pdf(
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
-    """Generate and return the student's A4 lab record PDF (title, certificate, index)."""
+    """Generate and return the student's A4 lab record PDF (front pages + approved experiments)."""
     rows = (
         db.query(Submission, Experiment)
         .join(Experiment, Submission.experiment_id == Experiment.id)
@@ -439,7 +439,18 @@ def download_record_pdf(
         .all()
     )
     approved_items = [
-        {"title": exp.title, "submitted_at": sub.submitted_at}
+        {
+            "number": exp.number,
+            "title": exp.title,
+            "aim": exp.aim,
+            "description": exp.description,
+            "algorithm": exp.algorithm,
+            "code": sub.code,
+            "output": sub.output,
+            "stderr": sub.stderr,
+            "result": sub.result,
+            "submitted_at": sub.submitted_at,
+        }
         for sub, exp in rows
     ]
     pdf_bytes = build_record_pdf(

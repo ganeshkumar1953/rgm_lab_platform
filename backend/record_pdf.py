@@ -1,5 +1,6 @@
-"""ReportLab (A4) generator for Milestone 4 Stage 1: Title, Certificate, and Index pages."""
+"""ReportLab (A4) generator for Milestone 4: Title, Certificate, Index, and Experiment pages."""
 
+import textwrap
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +14,8 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.platypus import (
     BaseDocTemplate,
+    CondPageBreak,
+    Flowable,
     Frame,
     NextPageTemplate,
     PageBreak,
@@ -33,6 +36,36 @@ LOGO_PATH = TEMPLATES_DIR / "rgm_logo.jpg"
 BLACK_INK = HexColor("#111111")
 BLUE_INK = HexColor("#154389")
 WHITE = HexColor("#FFFFFF")
+CODE_BG = HexColor("#F5F7FA")
+CODE_BORDER = HexColor("#CBD5E1")
+ERROR_INK = HexColor("#991B1B")
+
+# Experiment page border & content frame geometry
+EXP_BORDER_MX = 36
+EXP_BORDER_MY = 38
+EXP_INNER_PAD = 14
+EXP_FRAME_X = EXP_BORDER_MX + EXP_INNER_PAD
+EXP_FRAME_Y = EXP_BORDER_MY + EXP_INNER_PAD
+EXP_FRAME_W = PAGE_W - 2 * EXP_FRAME_X
+EXP_FRAME_H = PAGE_H - 2 * EXP_FRAME_Y
+CODE_WRAP_CHARS = 86
+
+
+class _PageMarker(Flowable):
+    """Zero-size flowable that records the exact document page number when drawn."""
+
+    def __init__(self, tracker: dict, key: str, exp_index: int):
+        super().__init__()
+        self.tracker = tracker
+        self.key = key
+        self.exp_index = exp_index
+        self.width = 0
+        self.height = 0
+
+    def draw(self):
+        page_num = self.canv.getPageNumber()
+        entry = self.tracker.setdefault(self.exp_index, {})
+        entry[self.key] = page_num
 
 
 def _luminance_to_ink_image(
@@ -523,17 +556,146 @@ def _draw_index_page_chrome(canvas, doc) -> None:
     canvas.restoreState()
 
 
-def build_record_pdf(
+def _draw_experiment_page_chrome(
+    canvas,
+    doc,
+    reg_no: str,
+    first_exp_doc_page: int | None,
+) -> None:
+    """Render four-side border, reg_no outside top-right, and experiment page number at bottom."""
+    canvas.saveState()
+
+    # Four-side rectangular border
+    canvas.setStrokeColor(BLACK_INK)
+    canvas.setLineWidth(1.0)
+    canvas.rect(
+        EXP_BORDER_MX,
+        EXP_BORDER_MY,
+        PAGE_W - 2 * EXP_BORDER_MX,
+        PAGE_H - 2 * EXP_BORDER_MY,
+        stroke=1,
+        fill=0,
+    )
+
+    # Registration number ONLY (no label) outside the border at top right
+    canvas.setFont("Helvetica-Bold", 9.5)
+    canvas.setFillColor(BLACK_INK)
+    canvas.drawRightString(PAGE_W - EXP_BORDER_MX, PAGE_H - EXP_BORDER_MY + 8, reg_no)
+
+    # Page number centered at bottom, starting at 1 from the first experiment page
+    if first_exp_doc_page is not None:
+        exp_page_num = doc.page - first_exp_doc_page + 1
+        if exp_page_num >= 1:
+            canvas.setFont("Helvetica", 9.5)
+            canvas.drawCentredString(PAGE_W / 2.0, 20, str(exp_page_num))
+
+    canvas.restoreState()
+
+
+def _wrap_monospace_lines(text: str, width: int = CODE_WRAP_CHARS) -> list[str]:
+    """Wrap raw code/output text safely to fit inside the bordered box without clipping."""
+    if not text:
+        return []
+    # Normalize line endings and keep trailing blank lines minimal
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while len(raw_lines) > 1 and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    wrapped: list[str] = []
+    for line in raw_lines:
+        expanded = line.expandtabs(4)
+        if expanded == "":
+            wrapped.append("")
+            continue
+        chunks = textwrap.wrap(
+            expanded,
+            width=width,
+            expand_tabs=False,
+            replace_whitespace=False,
+            drop_whitespace=False,
+            break_long_words=True,
+            break_on_hyphens=False,
+        )
+        wrapped.extend(chunks if chunks else [""])
+    return wrapped
+
+
+def _build_code_block(
+    text: str,
+    line_style: ParagraphStyle,
+    empty_label: str = "(No output)",
+    text_color=BLACK_INK,
+) -> Table:
+    """Build a multi-page splittable monospace block with wrapping and zero data loss."""
+    lines = _wrap_monospace_lines(text)
+    if not lines:
+        lines = [empty_label]
+
+    style = ParagraphStyle(
+        f"{line_style.name}_{text_color.hexval()}",
+        parent=line_style,
+        textColor=text_color,
+    )
+
+    rows = []
+    for line in lines:
+        if line == "":
+            markup = "&nbsp;"
+        else:
+            # Escape XML chars and preserve indentation/consecutive spaces
+            markup = escape(line).replace(" ", "&nbsp;")
+        rows.append([Paragraph(markup, style)])
+
+    tbl = Table(rows, colWidths=[EXP_FRAME_W], splitByRow=1)
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.6, CODE_BORDER),
+                ("BACKGROUND", (0, 0), (-1, -1), CODE_BG),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (-1, -1), 1.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.0),
+                ("TOPPADDING", (0, 0), (-1, 0), 6),
+                ("BOTTOMPADDING", (0, -1), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+        )
+    )
+    return tbl
+
+
+def _build_text_paragraphs(text: str, style: ParagraphStyle) -> list[Paragraph]:
+    """Split multi-line prose into wrappable Paragraphs preserving line breaks."""
+    raw_lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while len(raw_lines) > 1 and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    paras: list[Paragraph] = []
+    for line in raw_lines:
+        if line.strip() == "":
+            paras.append(Paragraph("&nbsp;", style))
+        else:
+            paras.append(Paragraph(escape(line), style))
+    return paras
+
+
+def _format_range(start_page: int, end_page: int) -> str:
+    """Format an experiment's 1-based page range, e.g. '1' or '1-4'."""
+    if start_page == end_page:
+        return str(start_page)
+    return f"{start_page}-{end_page}"
+
+
+def _render_pdf_pass(
     student_name: str,
     reg_no: str,
-    approved_items: Iterable[dict],
-) -> bytes:
-    """Build the A4 PDF containing Title, Certificate, and Index pages.
-
-    Each item in approved_items should have:
-        - "title": str
-        - "submitted_at": datetime | None
-    """
+    items_list: list[dict],
+    page_ranges: dict[int, str],
+    first_exp_doc_page: int | None,
+) -> tuple[bytes, dict[int, dict[str, int]]]:
+    """Build the full PDF in a single ReportLab pass and return bytes plus recorded page markers."""
+    tracker: dict[int, dict[str, int]] = {}
     buf = BytesIO()
     doc = BaseDocTemplate(
         buf,
@@ -546,9 +708,7 @@ def build_record_pdf(
         author="College Lab Platform",
     )
 
-    # Full-page dummy frames for Canvas-drawn pages 1 and 2
     full_frame = Frame(0, 0, PAGE_W, PAGE_H, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
-    # Index table frame sits cleanly below the INDEX heading
     index_frame = Frame(
         36,
         30,
@@ -559,6 +719,17 @@ def build_record_pdf(
         topPadding=0,
         bottomPadding=0,
         id="index_frame",
+    )
+    experiment_frame = Frame(
+        EXP_FRAME_X,
+        EXP_FRAME_Y,
+        EXP_FRAME_W,
+        EXP_FRAME_H,
+        leftPadding=0,
+        rightPadding=0,
+        topPadding=0,
+        bottomPadding=0,
+        id="experiment_frame",
     )
 
     doc.addPageTemplates(
@@ -578,16 +749,24 @@ def build_record_pdf(
                 frames=[index_frame],
                 onPage=_draw_index_page_chrome,
             ),
+            PageTemplate(
+                id="experiment_page",
+                frames=[experiment_frame],
+                onPage=lambda c, d: _draw_experiment_page_chrome(
+                    c, d, reg_no, first_exp_doc_page
+                ),
+            ),
         ]
     )
 
+    # Index styles
     header_style = ParagraphStyle(
         "IndexHeader",
         fontName="Helvetica-Bold",
         fontSize=9.5,
         leading=11.5,
         textColor=BLUE_INK,
-        alignment=1,  # center
+        alignment=1,
     )
     cell_center_style = ParagraphStyle(
         "IndexCellCenter",
@@ -603,7 +782,7 @@ def build_record_pdf(
         fontSize=10,
         leading=13,
         textColor=BLUE_INK,
-        alignment=0,  # left, wraps long experiment names
+        alignment=0,
         wordWrap="LTR",
     )
     empty_style = ParagraphStyle(
@@ -615,7 +794,74 @@ def build_record_pdf(
         alignment=1,
     )
 
-    # Exact column headers from wording.txt
+    # Experiment page styles
+    exp_hdr_left = ParagraphStyle(
+        "ExpHdrLeft",
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        leading=13,
+        textColor=BLACK_INK,
+        alignment=0,
+    )
+    exp_hdr_center = ParagraphStyle(
+        "ExpHdrCenter",
+        fontName="Helvetica-Bold",
+        fontSize=12,
+        leading=14.5,
+        textColor=BLACK_INK,
+        alignment=1,
+    )
+    exp_hdr_right = ParagraphStyle(
+        "ExpHdrRight",
+        fontName="Helvetica",
+        fontSize=10,
+        leading=13,
+        textColor=BLACK_INK,
+        alignment=2,
+    )
+    section_heading_style = ParagraphStyle(
+        "ExpSectionHeading",
+        fontName="Helvetica-Bold",
+        fontSize=11,
+        leading=14,
+        textColor=BLACK_INK,
+        spaceBefore=10,
+        spaceAfter=4,
+        keepWithNext=True,
+    )
+    block_heading_style = ParagraphStyle(
+        "ExpBlockHeading",
+        parent=section_heading_style,
+        keepWithNext=False,
+    )
+    body_style = ParagraphStyle(
+        "ExpBody",
+        fontName="Helvetica",
+        fontSize=10,
+        leading=13.5,
+        textColor=BLACK_INK,
+        wordWrap="LTR",
+    )
+    code_line_style = ParagraphStyle(
+        "ExpCodeLine",
+        fontName="Courier",
+        fontSize=8.5,
+        leading=10.5,
+        textColor=BLACK_INK,
+        wordWrap="LTR",
+    )
+    stderr_label_style = ParagraphStyle(
+        "ExpStderrLabel",
+        fontName="Helvetica-Bold",
+        fontSize=9,
+        leading=12,
+        textColor=ERROR_INK,
+        spaceBefore=4,
+        spaceAfter=2,
+        keepWithNext=True,
+    )
+
+    # Build Index table (exact column headers from wording.txt)
     headers = [
         Paragraph("Sl.<br/>No.", header_style),
         Paragraph("Date", header_style),
@@ -626,17 +872,17 @@ def build_record_pdf(
     ]
     table_data = [headers]
 
-    items_list = list(approved_items)
     for idx, item in enumerate(items_list, start=1):
         submitted_at = item.get("submitted_at")
         date_str = submitted_at.strftime("%d/%m/%y") if submitted_at else ""
         title_text = escape(str(item.get("title", "")))
+        page_range = page_ranges.get(idx, "")
         table_data.append(
             [
                 Paragraph(str(idx), cell_center_style),
                 Paragraph(date_str, cell_center_style),
                 Paragraph(title_text, exp_name_style),
-                "",  # Page No. left blank in Stage 1
+                Paragraph(page_range, cell_center_style) if page_range else "",
                 "",  # Marks left blank
                 "",  # Remarks left blank
             ]
@@ -672,7 +918,7 @@ def build_record_pdf(
     )
     index_table.setStyle(TableStyle(style_cmds))
 
-    story = [
+    story: list = [
         NextPageTemplate("certificate_page"),
         PageBreak(),
         NextPageTemplate("index_page"),
@@ -680,5 +926,123 @@ def build_record_pdf(
         Spacer(1, 2),
         index_table,
     ]
+
+    # Append one section per approved experiment (each starting on a new page)
+    for idx, item in enumerate(items_list, start=1):
+        story.append(NextPageTemplate("experiment_page"))
+        story.append(PageBreak())
+        story.append(_PageMarker(tracker, "start", idx))
+
+        exp_no = item.get("number", idx)
+        title_text = escape(str(item.get("title", "")))
+        submitted_at = item.get("submitted_at")
+        date_str = submitted_at.strftime("%d/%m/%y") if submitted_at else ""
+
+        # Top header: Exp No. (left), Title (center), Submission date (right)
+        hdr_table = Table(
+            [
+                [
+                    Paragraph(f"Exp. No. {escape(str(exp_no))}", exp_hdr_left),
+                    Paragraph(title_text, exp_hdr_center),
+                    Paragraph(date_str, exp_hdr_right),
+                ]
+            ],
+            colWidths=[80, EXP_FRAME_W - 150, 70],
+        )
+        hdr_table.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.9, BLACK_INK),
+                ]
+            )
+        )
+        story.append(hdr_table)
+        story.append(Spacer(1, 6))
+
+        # Section order: Aim, Description, Algorithm (skip if empty), Code, Output, Result
+        aim_text = str(item.get("aim", "")).strip()
+        story.append(Paragraph("Aim", section_heading_style))
+        story.extend(_build_text_paragraphs(aim_text, body_style))
+
+        desc_text = str(item.get("description", "")).strip()
+        story.append(Paragraph("Description", section_heading_style))
+        story.extend(_build_text_paragraphs(desc_text, body_style))
+
+        algo_text = str(item.get("algorithm", "")).strip()
+        if algo_text:
+            story.append(Paragraph("Algorithm", section_heading_style))
+            story.extend(_build_text_paragraphs(algo_text, body_style))
+
+        story.append(CondPageBreak(72))
+        story.append(Paragraph("Code", block_heading_style))
+        story.append(_build_code_block(str(item.get("code", "")), code_line_style, "(No code)"))
+
+        stdout_text = str(item.get("output", ""))
+        stderr_text = str(item.get("stderr", ""))
+        story.append(CondPageBreak(72))
+        story.append(Paragraph("Output", block_heading_style))
+        if stdout_text and stderr_text:
+            story.append(_build_code_block(stdout_text, code_line_style, "(No output)"))
+            story.append(CondPageBreak(48))
+            story.append(Paragraph("Errors / stderr", stderr_label_style))
+            story.append(_build_code_block(stderr_text, code_line_style, "", text_color=ERROR_INK))
+        elif stderr_text:
+            story.append(_build_code_block(stderr_text, code_line_style, "", text_color=ERROR_INK))
+        else:
+            story.append(_build_code_block(stdout_text, code_line_style, "(No output)"))
+
+        result_text = str(item.get("result", "")).strip()
+        story.append(Paragraph("Result", section_heading_style))
+        story.extend(_build_text_paragraphs(result_text, body_style))
+
+        story.append(_PageMarker(tracker, "end", idx))
+
     doc.build(story)
-    return buf.getvalue()
+    return buf.getvalue(), tracker
+
+
+def build_record_pdf(
+    student_name: str,
+    reg_no: str,
+    approved_items: Iterable[dict],
+) -> bytes:
+    """Build the A4 PDF containing Title, Certificate, Index, and approved Experiment pages.
+
+    Uses two passes when experiments are present so the Index Page No. column
+    shows exact 1-based ranges starting from the first experiment page.
+    """
+    # Always order experiments by experiment number
+    items_list = sorted(
+        list(approved_items),
+        key=lambda item: item.get("number", 0),
+    )
+
+    if not items_list:
+        pdf_bytes, _ = _render_pdf_pass(student_name, reg_no, [], {}, None)
+        return pdf_bytes
+
+    # Pass 1: measure exact start/end document pages for every experiment
+    _, tracker = _render_pdf_pass(student_name, reg_no, items_list, {}, None)
+    first_exp_doc_page = tracker[1]["start"]
+    page_ranges = {
+        idx: _format_range(
+            tracker[idx]["start"] - first_exp_doc_page + 1,
+            tracker[idx]["end"] - first_exp_doc_page + 1,
+        )
+        for idx in range(1, len(items_list) + 1)
+    }
+
+    # Pass 2: render final PDF with exact Page No. ranges and bottom page numbers
+    pdf_bytes, _ = _render_pdf_pass(
+        student_name,
+        reg_no,
+        items_list,
+        page_ranges,
+        first_exp_doc_page,
+    )
+    return pdf_bytes
