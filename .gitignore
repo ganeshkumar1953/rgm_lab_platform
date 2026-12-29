@@ -232,3 +232,6 @@ node_modules/
 
 # Local student import CSV
 backend/students.csv
+
+# Database backups
+backups/

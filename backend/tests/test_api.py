@@ -1,0 +1,401 @@
+"""Pytest suite for backend API, auth lockout, isolation, PDF blocking, and Docker sandbox."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+# Ensure backend modules are importable when pytest runs from repo root or backend/
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import main  # noqa: E402
+from auth import hash_password  # noqa: E402
+from backup import create_backup  # noqa: E402
+from database import Base, get_db  # noqa: E402
+from models import Experiment, User  # noqa: E402
+from seed import seed_experiments, seed_users  # noqa: E402
+
+
+@pytest.fixture()
+def client(tmp_path):
+    """Provide a TestClient backed by a fresh temporary SQLite database."""
+    db_file = tmp_path / "test_lab.db"
+    test_engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+    Base.metadata.create_all(bind=test_engine)
+    db = TestingSessionLocal()
+    try:
+        seed_users(db)  # Seeds FAC001 / faculty123
+        seed_experiments(db)  # Seeds Exp 1 and Exp 2 (no experiment_date initially)
+        db.add_all(
+            [
+                User(
+                    name="Student One",
+                    reg_no="24091A0501",
+                    password_hash=hash_password("student123"),
+                    role="student",
+                ),
+                User(
+                    name="Student Two",
+                    reg_no="24091A0502",
+                    password_hash=hash_password("student123"),
+                    role="student",
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    def override_get_db():
+        session = TestingSessionLocal()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    main._reset_login_lockouts()
+    main.app.dependency_overrides[get_db] = override_get_db
+    orig_engine, orig_session_local = main.engine, main.SessionLocal
+    main.engine = test_engine
+    main.SessionLocal = TestingSessionLocal
+    try:
+        with TestClient(main.app) as test_client:
+            # Expose db_file & session factory for backup / direct inspection
+            test_client.test_db_file = db_file  # type: ignore[attr-defined]
+            test_client.test_session_local = TestingSessionLocal  # type: ignore[attr-defined]
+            yield test_client
+    finally:
+        main.app.dependency_overrides.clear()
+        main.engine = orig_engine
+        main.SessionLocal = orig_session_local
+        main._reset_login_lockouts()
+        test_engine.dispose()
+
+
+def _auth_header(client: TestClient, reg_no: str, password: str) -> dict[str, str]:
+    resp = client.post("/login", json={"reg_no": reg_no, "password": password})
+    assert resp.status_code == 200, resp.text
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+# --- Login & Lockout ---
+
+
+def test_login_and_me(client: TestClient):
+    fac_headers = _auth_header(client, "FAC001", "faculty123")
+    me_fac = client.get("/me", headers=fac_headers)
+    assert me_fac.status_code == 200
+    assert me_fac.json()["reg_no"] == "FAC001"
+    assert me_fac.json()["role"] == "faculty"
+
+    stu_headers = _auth_header(client, "24091A0501", "student123")
+    me_stu = client.get("/me", headers=stu_headers)
+    assert me_stu.status_code == 200
+    assert me_stu.json()["reg_no"] == "24091A0501"
+    assert me_stu.json()["role"] == "student"
+
+    bad = client.post("/login", json={"reg_no": "24091A0501", "password": "wrong"})
+    assert bad.status_code == 401
+    assert "detail" in bad.json()
+
+    # Public /register must remain disabled
+    reg = client.post(
+        "/register",
+        json={"name": "Nope", "reg_no": "FAKE01", "password": "password1", "role": "faculty"},
+    )
+    assert reg.status_code == 404
+
+
+def test_login_lockout_after_five_wrong_passwords(client: TestClient, monkeypatch):
+    fake_now = [1_000_000.0]
+    monkeypatch.setattr(main.time, "time", lambda: fake_now[0])
+
+    # 5 wrong passwords for Student One lock only that reg_no
+    for _ in range(5):
+        r = client.post("/login", json={"reg_no": "24091A0501", "password": "wrong"})
+        assert r.status_code == 401
+        assert "detail" in r.json()
+
+    # 6th attempt even with the correct password is locked
+    locked = client.post("/login", json={"reg_no": "24091A0501", "password": "student123"})
+    assert locked.status_code == 429
+    assert "locked" in locked.json()["detail"].lower()
+
+    # Other accounts are unaffected
+    other = client.post("/login", json={"reg_no": "24091A0502", "password": "student123"})
+    assert other.status_code == 200
+
+    # Still locked just before 5 minutes
+    fake_now[0] += 299.0
+    still_locked = client.post("/login", json={"reg_no": "24091A0501", "password": "student123"})
+    assert still_locked.status_code == 429
+
+    # Unlocked after 5 minutes
+    fake_now[0] += 2.0
+    unlocked = client.post("/login", json={"reg_no": "24091A0501", "password": "student123"})
+    assert unlocked.status_code == 200
+    assert "access_token" in unlocked.json()
+
+
+def test_login_success_resets_failed_count(client: TestClient):
+    for _ in range(4):
+        assert client.post("/login", json={"reg_no": "24091A0501", "password": "bad"}).status_code == 401
+
+    assert client.post("/login", json={"reg_no": "24091A0501", "password": "student123"}).status_code == 200
+
+    # Counter was reset, so 4 more failures do not lock yet
+    for _ in range(4):
+        assert client.post("/login", json={"reg_no": "24091A0501", "password": "bad"}).status_code == 401
+    assert client.post("/login", json={"reg_no": "24091A0501", "password": "student123"}).status_code == 200
+
+
+# --- Role Checks ---
+
+
+def test_role_enforcement(client: TestClient):
+    assert client.get("/me").status_code in (401, 403)
+    assert client.get("/experiments").status_code in (401, 403)
+    assert client.get("/submissions").status_code in (401, 403)
+    assert client.get("/record/pdf").status_code in (401, 403)
+    assert client.post("/run", json={"language": "python", "code": "print(1)"}).status_code in (401, 403)
+
+    stu = _auth_header(client, "24091A0501", "student123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+
+    exps = client.get("/experiments", headers=stu).json()
+    exp_id = exps[0]["id"]
+
+    # Student blocked from faculty endpoints
+    assert (
+        client.post(
+            "/experiments",
+            headers=stu,
+            json={
+                "number": 10,
+                "title": "Blocked",
+                "aim": "a",
+                "description": "d",
+                "algorithm": "alg",
+                "experiment_date": "2026-07-01",
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch(f"/experiments/{exp_id}", headers=stu, json={"experiment_date": "2026-07-01"}).status_code
+        == 403
+    )
+    assert client.get("/submissions", headers=stu).status_code == 403
+    assert (
+        client.patch("/submissions/1/review", headers=stu, json={"status": "approved", "comment": "no"}).status_code
+        == 403
+    )
+
+    # Faculty blocked from student endpoints
+    assert (
+        client.post(f"/experiments/{exp_id}/submit", headers=fac, json={"code": "print(1)", "result": "ok"}).status_code
+        == 403
+    )
+    assert client.get("/record/pdf", headers=fac).status_code == 403
+
+
+# --- Isolation & Full Review Flow ---
+
+
+def test_student_isolation_and_full_submission_flow(client: TestClient):
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    exps = client.get("/experiments", headers=stu1).json()
+    exp_id = exps[0]["id"]
+    assert exps[0]["my_status"] == "not_started"
+
+    # 1. Student 1 submits code (server executes it in Docker)
+    sub_resp = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu1,
+        json={"code": "print('FIRST_ATTEMPT')", "result": "First result."},
+    )
+    assert sub_resp.status_code == 200, sub_resp.text
+    sub = sub_resp.json()
+    assert sub["status"] == "submitted"
+    assert sub["exit_code"] == 0
+    assert "FIRST_ATTEMPT" in sub["output"]
+
+    # Student 2 must only see their own (empty) state
+    s2_list = client.get("/experiments", headers=stu2).json()
+    assert s2_list[0]["my_status"] == "not_started"
+    assert s2_list[0]["my_faculty_comment"] == ""
+    s2_detail = client.get(f"/experiments/{exp_id}", headers=stu2).json()
+    assert s2_detail["my_submission"] is None
+
+    # 2. Faculty sees submission and requests changes with a comment
+    fac_subs = client.get(f"/submissions?experiment_id={exp_id}", headers=fac)
+    assert fac_subs.status_code == 200
+    assert len(fac_subs.json()) == 1
+    assert fac_subs.json()[0]["student_reg_no"] == "24091A0501"
+
+    req_changes = client.patch(
+        f"/submissions/{sub['id']}/review",
+        headers=fac,
+        json={"status": "changes_requested", "comment": "Print the final value clearly."},
+    )
+    assert req_changes.status_code == 200
+    assert req_changes.json()["status"] == "changes_requested"
+    assert req_changes.json()["faculty_comment"] == "Print the final value clearly."
+
+    # Student 1 sees status and comment; Student 2 still does not
+    s1_detail = client.get(f"/experiments/{exp_id}", headers=stu1).json()
+    assert s1_detail["my_submission"]["status"] == "changes_requested"
+    assert s1_detail["my_submission"]["faculty_comment"] == "Print the final value clearly."
+    assert client.get(f"/experiments/{exp_id}", headers=stu2).json()["my_submission"] is None
+
+    # 3. Student 1 resubmits -> server re-runs code and resets review state
+    resub_resp = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu1,
+        json={"code": "print('SECOND_ATTEMPT=85.6')", "result": "Updated result."},
+    )
+    assert resub_resp.status_code == 200, resub_resp.text
+    resub = resub_resp.json()
+    assert resub["id"] == sub["id"]
+    assert resub["status"] == "submitted"
+    assert resub["faculty_comment"] == ""
+    assert resub["reviewed_at"] is None
+    assert "SECOND_ATTEMPT=85.6" in resub["output"]
+
+    # 4. Faculty approves resubmission
+    approved = client.patch(
+        f"/submissions/{sub['id']}/review",
+        headers=fac,
+        json={"status": "approved", "comment": "Approved."},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["reviewed_at"] is not None
+
+    s1_list = client.get("/experiments", headers=stu1).json()
+    assert s1_list[0]["my_status"] == "approved"
+    assert s1_list[0]["my_faculty_comment"] == "Approved."
+
+
+# --- Record PDF Blocking ---
+
+
+def test_record_pdf_blocking_and_success(client: TestClient):
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    # 0 approved experiments -> 400
+    r0 = client.get("/record/pdf", headers=stu)
+    assert r0.status_code == 400
+    assert "approved" in r0.json()["detail"].lower()
+
+    # Submit and approve Exp 1 while experiment_date is still None
+    exps = client.get("/experiments", headers=stu).json()
+    exp_id = exps[0]["id"]
+    sub = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu,
+        json={"code": "print('ok')", "result": "Done."},
+    ).json()
+    client.patch(
+        f"/submissions/{sub['id']}/review",
+        headers=fac,
+        json={"status": "approved", "comment": "Good"},
+    )
+
+    # Approved experiment missing date -> 400
+    r_missing = client.get("/record/pdf", headers=stu)
+    assert r_missing.status_code == 400
+    assert "date" in r_missing.json()["detail"].lower()
+    assert f"Exp {exps[0]['number']}" in r_missing.json()["detail"]
+
+    # Set experiment_date -> 200 PDF
+    upd = client.patch(
+        f"/experiments/{exp_id}",
+        headers=fac,
+        json={"experiment_date": "2026-07-02"},
+    )
+    assert upd.status_code == 200
+
+    r_ok = client.get("/record/pdf", headers=stu)
+    assert r_ok.status_code == 200
+    assert "application/pdf" in r_ok.headers["content-type"]
+    assert r_ok.content.startswith(b"%PDF")
+
+
+# --- Docker Sandbox ---
+
+
+def test_sandbox_timeout_and_no_network(client: TestClient):
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    # Infinite loop must time out at 5s and clean up its container
+    r_timeout = client.post(
+        "/run",
+        headers=stu,
+        json={"language": "python", "code": "print('started')\nwhile True:\n    pass\n"},
+    )
+    assert r_timeout.status_code == 200
+    data = r_timeout.json()
+    assert data["exit_code"] == 124
+    assert "timed out" in data["stderr"].lower()
+
+    leftover = subprocess.check_output(
+        ["docker", "ps", "-a", "--filter", "name=lab-run-", "--format", "{{.Names}}"],
+        text=True,
+    ).strip()
+    assert leftover == "", f"Leftover sandbox containers: {leftover}"
+
+    # Outbound network access must be blocked inside container
+    net_code = (
+        "import socket, urllib.request\n"
+        "try:\n"
+        "    urllib.request.urlopen('http://1.1.1.1', timeout=2)\n"
+        "    print('HTTP_OK')\n"
+        "except Exception as e:\n"
+        "    print('HTTP_BLOCKED:' + type(e).__name__)\n"
+        "try:\n"
+        "    socket.create_connection(('1.1.1.1', 53), timeout=2)\n"
+        "    print('TCP_OK')\n"
+        "except Exception as e:\n"
+        "    print('TCP_BLOCKED:' + type(e).__name__)\n"
+    )
+    r_net = client.post("/run", headers=stu, json={"language": "python", "code": net_code})
+    assert r_net.status_code == 200
+    out = r_net.json()["stdout"]
+    assert "HTTP_BLOCKED:" in out and "HTTP_OK" not in out, out
+    assert "TCP_BLOCKED:" in out and "TCP_OK" not in out, out
+
+
+# --- Backup helper ---
+
+
+def test_backup_creates_valid_copy(client: TestClient, tmp_path):
+    backup_dir = tmp_path / "backups"
+    dest = create_backup(db_path=client.test_db_file, backups_dir=backup_dir)
+    assert dest.exists()
+    assert dest.parent == backup_dir
+    assert dest.stat().st_size > 0
+    # Verify backup opens cleanly as SQLite and preserves seeded rows
+    import sqlite3
+
+    with sqlite3.connect(str(dest)) as conn:
+        user_count = conn.execute("SELECT count(*) FROM users").fetchone()[0]
+        exp_count = conn.execute("SELECT count(*) FROM experiments").fetchone()[0]
+    assert user_count == 3
+    assert exp_count == 2

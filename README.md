@@ -32,3 +32,19 @@ Optional — set a persistent JWT secret before starting the backend:
 ```powershell
 $env:JWT_SECRET_KEY = "replace-with-a-strong-random-secret"
 ```
+
+## Backup and Restore (SQLite)
+
+Create a safe, timestamped snapshot in `backups/` (works even while the backend is running):
+```powershell
+cd d:\College_Lab_Platform\backend
+.\.venv\Scripts\python.exe backup.py
+```
+
+To restore from a backup file:
+1. Stop the running backend server (`Ctrl+C`).
+2. Copy the chosen backup file over `backend\lab_platform.db`:
+   ```powershell
+   Copy-Item d:\College_Lab_Platform\backups\lab_platform_YYYYMMDD_HHMMSS.db d:\College_Lab_Platform\backend\lab_platform.db -Force
+   ```
+3. Restart the backend server.

@@ -1,6 +1,8 @@
 """FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
 import re
+import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -120,16 +122,73 @@ def _to_submission_out(sub: Submission) -> SubmissionOut:
 
 # --- Authentication ---
 
+# Track failed login attempts per reg_no in memory (5 failures -> 5 min lock)
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 5 * 60
+_login_attempts_lock = threading.Lock()
+_login_attempts: dict[str, dict[str, float | int]] = {}
+
+
+def _format_lock_detail(seconds_left: int) -> str:
+    """Return a readable lockout error message for the remaining duration."""
+    minutes, seconds = divmod(max(1, seconds_left), 60)
+    if minutes and seconds:
+        wait_text = f"{minutes}m {seconds}s"
+    elif minutes:
+        wait_text = f"{minutes} minute(s)"
+    else:
+        wait_text = f"{seconds} second(s)"
+    return (
+        f"Too many failed login attempts. Login is locked for this registration "
+        f"number. Try again in {wait_text}."
+    )
+
+
+def _reset_login_lockouts() -> None:
+    """Clear in-memory login lockout state (used by tests)."""
+    with _login_attempts_lock:
+        _login_attempts.clear()
+
 
 @app.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     """Authenticate a user by reg_no and password and return a JWT."""
-    user = db.query(User).filter(User.reg_no == payload.reg_no.strip()).first()
+    reg_no = payload.reg_no.strip()
+    now = time.time()
+
+    with _login_attempts_lock:
+        entry = _login_attempts.get(reg_no)
+        if entry is not None:
+            locked_until = float(entry.get("locked_until", 0.0))
+            if locked_until > now:
+                remaining = int(locked_until - now + 0.999)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=_format_lock_detail(remaining),
+                )
+            if locked_until:
+                # Lock period expired; start fresh
+                _login_attempts.pop(reg_no, None)
+
+    user = db.query(User).filter(User.reg_no == reg_no).first()
     if user is None or not verify_password(payload.password, user.password_hash):
+        with _login_attempts_lock:
+            entry = _login_attempts.get(reg_no, {"count": 0, "locked_until": 0.0})
+            new_count = int(entry["count"]) + 1
+            if new_count >= MAX_FAILED_LOGIN_ATTEMPTS:
+                _login_attempts[reg_no] = {
+                    "count": new_count,
+                    "locked_until": now + LOGIN_LOCKOUT_SECONDS,
+                }
+            else:
+                _login_attempts[reg_no] = {"count": new_count, "locked_until": 0.0}
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid registration number or password",
         )
+
+    with _login_attempts_lock:
+        _login_attempts.pop(reg_no, None)
 
     token = create_access_token(user_id=user.id, role=user.role)
     return TokenResponse(access_token=token)
