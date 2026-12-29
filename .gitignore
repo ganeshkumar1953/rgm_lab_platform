@@ -237,3 +237,6 @@ backend/students.csv
 
 # Database backups
 backups/
+
+# Uploaded datasets
+backend/datasets/

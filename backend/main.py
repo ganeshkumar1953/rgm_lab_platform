@@ -8,7 +8,7 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from allocation_pdf import apply_allocation_mappings, preview_allocation_pdf
@@ -21,8 +21,16 @@ from auth import (
     verify_password,
 )
 from database import Base, SessionLocal, engine, get_db
+from datasets import (
+    build_dataset_preview,
+    delete_dataset_file,
+    resolve_dataset_path,
+    save_dataset_bytes,
+    validate_dataset_content,
+)
 from models import (
     Batch,
+    Dataset,
     Experiment,
     FacultyAssignment,
     Lab,
@@ -47,6 +55,8 @@ from schemas import (
     BatchCreate,
     BatchOut,
     BatchUpdate,
+    DatasetOut,
+    DatasetPreviewOut,
     DraftOut,
     DraftUpsertRequest,
     ExperimentCreate,
@@ -820,6 +830,264 @@ def save_student_draft(
     db.commit()
     db.refresh(draft)
     return draft
+
+
+# --- Dataset Management (Milestone 2G) ---
+
+
+def _to_dataset_out(ds: Dataset, owner: User) -> DatasetOut:
+    return DatasetOut(
+        id=ds.id,
+        owner_id=ds.owner_id,
+        owner_name=owner.name,
+        owner_reg_no=owner.reg_no,
+        experiment_id=ds.experiment_id,
+        scope=ds.scope,
+        original_filename=ds.original_filename,
+        file_ext=ds.file_ext,
+        content_type=ds.content_type,
+        size_bytes=ds.size_bytes,
+        sha256=ds.sha256,
+        created_at=ds.created_at,
+    )
+
+
+def _can_access_experiment_for_user(db: Session, user: User, exp: Experiment) -> bool:
+    if user.role == "admin":
+        return True
+    if user.role == "faculty":
+        return _can_faculty_access_experiment(db, user.id, exp)
+    if user.role == "student":
+        return _can_student_access_experiment(db, user.id, exp)
+    return False
+
+
+def _can_read_dataset(db: Session, user: User, ds: Dataset, owner: User) -> bool:
+    if ds.scope == "personal" or ds.experiment_id is None:
+        return ds.owner_id == user.id
+
+    exp = db.query(Experiment).filter(Experiment.id == ds.experiment_id).first()
+    if exp is None or not _can_access_experiment_for_user(db, user, exp):
+        return False
+
+    if user.role == "admin":
+        return True
+    if ds.owner_id == user.id:
+        return True
+    if user.role == "faculty":
+        if owner.role == "student":
+            return ds.owner_id in _get_faculty_student_ids(db, user.id)
+        return True
+    if user.role == "student":
+        # Students can read faculty/admin-shared experiment datasets, never another student's
+        return owner.role in ("faculty", "admin")
+    return False
+
+
+@app.post("/datasets", response_model=DatasetOut, status_code=status.HTTP_201_CREATED)
+async def upload_dataset(
+    file: UploadFile = File(...),
+    experiment_id: Optional[int] = Form(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Upload a personal or experiment-specific dataset (CSV, XLSX, JSON, ZIP)."""
+    scope = "personal"
+    if experiment_id is not None:
+        exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+        if exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Experiment not found",
+            )
+        if not _can_access_experiment_for_user(db, current_user, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this experiment",
+            )
+        scope = "experiment"
+
+    content = await file.read()
+    try:
+        safe_name, ext, content_type = validate_dataset_content(
+            file.filename or "", content
+        )
+        stored_rel_path, sha256 = save_dataset_bytes(current_user.id, ext, content)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    ds = Dataset(
+        owner_id=current_user.id,
+        experiment_id=experiment_id,
+        scope=scope,
+        original_filename=safe_name,
+        stored_rel_path=stored_rel_path,
+        file_ext=ext,
+        content_type=content_type,
+        size_bytes=len(content),
+        sha256=sha256,
+    )
+    db.add(ds)
+    try:
+        db.commit()
+    except Exception:
+        delete_dataset_file(stored_rel_path)
+        raise
+    db.refresh(ds)
+    return _to_dataset_out(ds, current_user)
+
+
+@app.get("/datasets", response_model=list[DatasetOut])
+def list_datasets(
+    experiment_id: Optional[int] = Query(default=None),
+    scope: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List datasets accessible to the logged-in user."""
+    if scope is not None and scope not in ("personal", "experiment"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid scope filter. Use 'personal' or 'experiment'.",
+        )
+    if experiment_id is not None:
+        exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+        if exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Experiment not found",
+            )
+        if not _can_access_experiment_for_user(db, current_user, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this experiment",
+            )
+
+    query = db.query(Dataset, User).join(User, Dataset.owner_id == User.id)
+    if experiment_id is not None:
+        query = query.filter(Dataset.experiment_id == experiment_id)
+    if scope is not None:
+        query = query.filter(Dataset.scope == scope)
+
+    rows = query.order_by(Dataset.created_at.desc()).all()
+    return [
+        _to_dataset_out(ds, owner)
+        for ds, owner in rows
+        if _can_read_dataset(db, current_user, ds, owner)
+    ]
+
+
+def _get_dataset_or_404(db: Session, dataset_id: int) -> tuple[Dataset, User]:
+    row = (
+        db.query(Dataset, User)
+        .join(User, Dataset.owner_id == User.id)
+        .filter(Dataset.id == dataset_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Dataset not found",
+        )
+    return row
+
+
+@app.get("/datasets/{dataset_id}/preview", response_model=DatasetPreviewOut)
+def preview_dataset(
+    dataset_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Preview an accessible dataset (CSV, XLSX, JSON, or ZIP)."""
+    ds, owner = _get_dataset_or_404(db, dataset_id)
+    if not _can_read_dataset(db, current_user, ds, owner):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this dataset",
+        )
+    try:
+        preview = build_dataset_preview(ds.stored_rel_path, ds.file_ext)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return DatasetPreviewOut(
+        dataset_id=ds.id,
+        original_filename=ds.original_filename,
+        file_ext=ds.file_ext,
+        size_bytes=ds.size_bytes,
+        preview=preview,
+    )
+
+
+@app.get("/datasets/{dataset_id}/download")
+def download_dataset(
+    dataset_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Download an accessible dataset file."""
+    ds, owner = _get_dataset_or_404(db, dataset_id)
+    if not _can_read_dataset(db, current_user, ds, owner):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this dataset",
+        )
+    try:
+        file_path = resolve_dataset_path(ds.stored_rel_path)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if not file_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Dataset file is missing from storage",
+        )
+    return FileResponse(
+        path=str(file_path),
+        media_type=ds.content_type,
+        filename=ds.original_filename,
+    )
+
+
+@app.delete("/datasets/{dataset_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_dataset(
+    dataset_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a dataset (owner or admin only)."""
+    ds, _ = _get_dataset_or_404(db, dataset_id)
+    if ds.owner_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the dataset owner or an admin can delete this dataset",
+        )
+    if ds.experiment_id is not None and current_user.role != "admin":
+        exp = db.query(Experiment).filter(Experiment.id == ds.experiment_id).first()
+        if exp is None or not _can_access_experiment_for_user(db, current_user, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You no longer have access to this experiment",
+            )
+
+    rel_path = ds.stored_rel_path
+    db.delete(ds)
+    db.commit()
+    delete_dataset_file(rel_path)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --- Submissions ---

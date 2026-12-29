@@ -201,6 +201,33 @@ class DraftOut(BaseModel):
     updated_at: datetime
 
 
+class DatasetOut(BaseModel):
+    """Dataset metadata returned by upload and list endpoints."""
+
+    id: int
+    owner_id: int
+    owner_name: str
+    owner_reg_no: str
+    experiment_id: Optional[int] = None
+    scope: Literal["personal", "experiment"]
+    original_filename: str
+    file_ext: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    created_at: datetime
+
+
+class DatasetPreviewOut(BaseModel):
+    """Preview payload returned by GET /datasets/{dataset_id}/preview."""
+
+    dataset_id: int
+    original_filename: str
+    file_ext: str
+    size_bytes: int
+    preview: dict
+
+
 # --- Admin & Classroom Management Schemas ---
 
 

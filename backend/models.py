@@ -204,3 +204,24 @@ class StudentDraft(Base):
     result = Column(Text, nullable=False, default="")
     created_at = Column(DateTime, nullable=False, default=utc_now)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class Dataset(Base):
+    """Secure metadata for user personal or experiment-specific datasets."""
+
+    __tablename__ = "datasets"
+    __table_args__ = (
+        CheckConstraint("scope IN ('personal', 'experiment')", name="ck_datasets_scope"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=True, index=True)
+    scope = Column(String, nullable=False)  # "personal" or "experiment"
+    original_filename = Column(String, nullable=False)
+    stored_rel_path = Column(String, unique=True, nullable=False)
+    file_ext = Column(String, nullable=False)
+    content_type = Column(String, nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now)

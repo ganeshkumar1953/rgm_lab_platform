@@ -340,6 +340,29 @@ Request size limits:
 
 ---
 
+## Datasets
+
+Secure dataset management for students, faculty, and admins (`DATASETS_DIR`, default `backend/datasets/`).
+
+Allowed formats: `.csv` (UTF-8 with header), `.xlsx`, `.json`, `.zip`. Max upload size: `10 MB`.
+Security controls:
+- Filenames are sanitized; files are stored under randomized UUID paths (`u_<owner_id>/<uuid><ext>`) with SHA-256 checksums.
+- ZIP uploads reject `..` path-traversal, absolute paths, Windows drive letters, symlinks, corrupt entries, >`500` entries, and >`50 MB` uncompressed size.
+- `backend/datasets.py` provides `get_dataset_mount_spec(...)` for read-only Docker container mounts (`:/datasets/<filename>:ro`).
+
+Access rules:
+- **Personal datasets (`experiment_id` omitted):** strictly owner-only for upload, list, preview, download, and delete.
+- **Experiment datasets (`experiment_id` provided):** requires active lab/batch access to the experiment. Students can read faculty/admin-shared datasets for their accessible experiments (never another student's); faculty can read datasets for their assigned experiments/students; only the owner or an admin can delete.
+
+Endpoints:
+- `POST /datasets` (`201 Created`): `multipart/form-data` with `file` and optional `experiment_id` → `DatasetOut`.
+- `GET /datasets` (`200 OK`): optional `?experiment_id=&scope=personal|experiment` → array of `DatasetOut`.
+- `GET /datasets/{dataset_id}/preview` (`200 OK`): → `DatasetPreviewOut` (up to 20 rows/items for CSV/XLSX/JSON, up to 100 entries for ZIP).
+- `GET /datasets/{dataset_id}/download` (`200 OK`): binary file download with sanitized `filename`.
+- `DELETE /datasets/{dataset_id}` (`204 No Content`): owner or admin only; removes DB record and file from disk.
+
+---
+
 ## Record PDF
 
 ### `GET /record/pdf`

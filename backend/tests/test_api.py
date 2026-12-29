@@ -2069,3 +2069,178 @@ def test_student_drafts_ownership_isolation_and_persistence(client: TestClient, 
     )
     assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).status_code == 403
     assert client.put(f"/experiments/{exp1_id}/draft", headers=stu1, json={"code": "x=1"}).status_code == 403
+
+
+# --- Backend Milestone 2G Tests: Dataset Management ---
+
+
+def test_dataset_validation_limits_and_zip_traversal(client: TestClient, tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    monkeypatch.setenv("DATASETS_DIR", str(tmp_path / "datasets"))
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    # Unauthenticated blocked
+    assert client.get("/datasets").status_code in (401, 403)
+    assert client.post("/datasets", files={"file": ("a.csv", b"x,y\n1,2\n", "text/csv")}).status_code in (401, 403)
+
+    # Unsupported extension, empty file, invalid JSON, invalid CSV
+    assert client.post("/datasets", headers=stu, files={"file": ("bad.exe", b"mz", "application/octet-stream")}).status_code == 400
+    assert client.post("/datasets", headers=stu, files={"file": ("empty.csv", b"", "text/csv")}).status_code == 400
+    assert client.post("/datasets", headers=stu, files={"file": ("bad.json", b"{not-json", "application/json")}).status_code == 400
+
+    # Oversized (> 10 MB) rejected
+    oversized = b"a,b\n" + (b"1,2\n" * 2_700_000)
+    assert len(oversized) > 10 * 1024 * 1024
+    assert client.post("/datasets", headers=stu, files={"file": ("big.csv", oversized, "text/csv")}).status_code == 400
+
+    # ZIP path-traversal rejected
+    trav_buf = io.BytesIO()
+    with zipfile.ZipFile(trav_buf, "w") as zf:
+        zf.writestr("../../evil.txt", "pwn")
+    assert client.post("/datasets", headers=stu, files={"file": ("trav.zip", trav_buf.getvalue(), "application/zip")}).status_code == 400
+
+    # ZIP absolute path rejected
+    abs_buf = io.BytesIO()
+    with zipfile.ZipFile(abs_buf, "w") as zf:
+        zf.writestr("/etc/passwd", "x")
+    assert client.post("/datasets", headers=stu, files={"file": ("abs.zip", abs_buf.getvalue(), "application/zip")}).status_code == 400
+
+
+def test_dataset_crud_preview_download_mount_and_permissions(client: TestClient, tmp_path, monkeypatch):
+    import io
+    import zipfile
+    from openpyxl import Workbook
+    import datasets as ds_mod
+
+    monkeypatch.setenv("DATASETS_DIR", str(tmp_path / "datasets"))
+
+    info_a = _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    info_b = _assign_student_to_faculty(client, "24091A0502", "FAC001", lab_code="CS301", batch_name="CSE-B")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    exps = client.get("/experiments", headers=adm).json()
+    exp1_id, exp2_id = exps[0]["id"], exps[1]["id"]
+    _scope_experiment(client, exp1_id, info_a["lab"]["id"], info_a["batch"]["id"])
+    _scope_experiment(client, exp2_id, info_b["lab"]["id"], info_b["batch"]["id"])
+
+    # 1. Personal CSV dataset for stu1 (with unsafe path in filename -> sanitized)
+    csv_bytes = b"col1,col2\n1,a\n2,b\n"
+    up_p = client.post(
+        "/datasets",
+        headers=stu1,
+        files={"file": ("../../my data?.csv", csv_bytes, "text/csv")},
+    )
+    assert up_p.status_code == 201, up_p.text
+    p_ds = up_p.json()
+    assert p_ds["scope"] == "personal"
+    assert p_ds["original_filename"] == "my_data_.csv"
+
+    # Personal dataset is strictly private to stu1
+    assert [d["id"] for d in client.get("/datasets?scope=personal", headers=stu1).json()] == [p_ds["id"]]
+    assert client.get("/datasets?scope=personal", headers=stu2).json() == []
+    assert client.get("/datasets?scope=personal", headers=fac).json() == []
+    assert client.get(f"/datasets/{p_ds['id']}/preview", headers=stu2).status_code == 403
+    assert client.get(f"/datasets/{p_ds['id']}/download", headers=fac).status_code == 403
+    assert client.delete(f"/datasets/{p_ds['id']}", headers=stu2).status_code == 403
+
+    # Preview & download work for owner
+    prev_csv = client.get(f"/datasets/{p_ds['id']}/preview", headers=stu1)
+    assert prev_csv.status_code == 200
+    assert prev_csv.json()["preview"]["headers"] == ["col1", "col2"]
+    assert prev_csv.json()["preview"]["total_rows"] == 2
+    dl_csv = client.get(f"/datasets/{p_ds['id']}/download", headers=stu1)
+    assert dl_csv.status_code == 200
+    assert dl_csv.content == csv_bytes
+
+    # 2. Faculty uploads experiment-specific XLSX, JSON, and ZIP datasets for Exp 1 (CSE-A)
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["x", "y"])
+    ws.append([1, 2])
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+
+    up_xlsx = client.post(
+        "/datasets",
+        headers=fac,
+        data={"experiment_id": str(exp1_id)},
+        files={"file": ("train.xlsx", xlsx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert up_xlsx.status_code == 201, up_xlsx.text
+    xlsx_id = up_xlsx.json()["id"]
+
+    up_json = client.post(
+        "/datasets",
+        headers=fac,
+        data={"experiment_id": str(exp1_id)},
+        files={"file": ("config.json", b'[{"k": 1}, {"k": 2}]', "application/json")},
+    )
+    assert up_json.status_code == 201
+    json_id = up_json.json()["id"]
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("data/sample.csv", "a,b\n1,2\n")
+    up_zip = client.post(
+        "/datasets",
+        headers=fac,
+        data={"experiment_id": str(exp1_id)},
+        files={"file": ("bundle.zip", zip_buf.getvalue(), "application/zip")},
+    )
+    assert up_zip.status_code == 201
+    zip_id = up_zip.json()["id"]
+
+    assert client.get(f"/datasets/{xlsx_id}/preview", headers=stu1).json()["preview"]["format"] == "xlsx"
+    assert client.get(f"/datasets/{json_id}/preview", headers=stu1).json()["preview"]["total_items"] == 2
+    assert client.get(f"/datasets/{zip_id}/preview", headers=stu1).json()["preview"]["total_entries"] == 1
+
+    # Enrolled student (stu1) can read faculty-shared experiment datasets, but CANNOT delete them (403)
+    exp1_list = client.get(f"/datasets?experiment_id={exp1_id}", headers=stu1).json()
+    assert {d["id"] for d in exp1_list} == {xlsx_id, json_id, zip_id}
+    assert client.delete(f"/datasets/{xlsx_id}", headers=stu1).status_code == 403
+
+    # Cross-batch student (stu2 in CSE-B) cannot upload to or read Exp 1 (CSE-A) datasets
+    assert (
+        client.post(
+            "/datasets",
+            headers=stu2,
+            data={"experiment_id": str(exp1_id)},
+            files={"file": ("s2.csv", csv_bytes, "text/csv")},
+        ).status_code
+        == 403
+    )
+    assert client.get(f"/datasets?experiment_id={exp1_id}", headers=stu2).status_code == 403
+    assert client.get(f"/datasets/{xlsx_id}/preview", headers=stu2).status_code == 403
+
+    # Stu1 uploads own experiment dataset to Exp 1 -> faculty can read it, stu2 (even if in CSE-A) cannot
+    up_s1_exp = client.post(
+        "/datasets",
+        headers=stu1,
+        data={"experiment_id": str(exp1_id)},
+        files={"file": ("my_exp_data.csv", csv_bytes, "text/csv")},
+    )
+    assert up_s1_exp.status_code == 201
+    s1_exp_ds_id = up_s1_exp.json()["id"]
+    assert client.get(f"/datasets/{s1_exp_ds_id}/preview", headers=fac).status_code == 200
+
+    # Verify read-only Docker mount spec helper
+    session = client.test_session_local()
+    try:
+        from models import Dataset
+
+        ds_row = session.query(Dataset).filter(Dataset.id == s1_exp_ds_id).first()
+        host_path, mount_arg = ds_mod.get_dataset_mount_spec(ds_row.stored_rel_path, ds_row.original_filename)
+        assert host_path.exists()
+        assert mount_arg.endswith(":/datasets/my_exp_data.csv:ro")
+    finally:
+        session.close()
+
+    # Owner deletes dataset -> removed from DB and disk
+    assert client.delete(f"/datasets/{s1_exp_ds_id}", headers=stu1).status_code == 204
+    assert not host_path.exists()
+    assert client.get(f"/datasets/{s1_exp_ds_id}/preview", headers=stu1).status_code == 404
