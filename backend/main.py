@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 from auth import (
     create_access_token,
     get_current_user,
-    hash_password,
     require_faculty,
     require_student,
     verify_password,
@@ -34,7 +33,6 @@ from schemas import (
     SubmissionOut,
     SubmissionReviewRequest,
     TokenResponse,
-    UserCreate,
     UserOut,
 )
 from seed import seed_experiments, seed_users
@@ -121,29 +119,6 @@ def _to_submission_out(sub: Submission) -> SubmissionOut:
 
 
 # --- Authentication ---
-
-
-@app.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
-def register(payload: UserCreate, db: Session = Depends(get_db)):
-    """Register a new student or faculty user."""
-    reg_no = payload.reg_no.strip()
-    existing = db.query(User).filter(User.reg_no == reg_no).first()
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Registration number is already registered",
-        )
-
-    user = User(
-        name=payload.name.strip(),
-        reg_no=reg_no,
-        password_hash=hash_password(payload.password),
-        role=payload.role,
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return user
 
 
 @app.post("/login", response_model=TokenResponse)

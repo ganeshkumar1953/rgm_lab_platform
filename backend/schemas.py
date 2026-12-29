@@ -6,15 +6,6 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class UserCreate(BaseModel):
-    """Payload for POST /register."""
-
-    name: str = Field(..., min_length=1, max_length=100)
-    reg_no: str = Field(..., min_length=1, max_length=50)
-    password: str = Field(..., min_length=4, max_length=72)
-    role: Literal["student", "faculty"]
-
-
 class LoginRequest(BaseModel):
     """Payload for POST /login."""
 
