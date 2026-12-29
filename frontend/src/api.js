@@ -91,3 +91,25 @@ export function reviewSubmission(token, submissionId, status, comment) {
     body: { status, comment },
   });
 }
+
+/** Call GET /record/pdf (student only) and trigger a browser download. */
+export async function downloadRecord(token, regNo) {
+  const response = await fetch(`${API_BASE_URL}/record/pdf`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.detail || `Failed to download record (${response.status})`);
+  }
+
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `lab_record_${regNo}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}

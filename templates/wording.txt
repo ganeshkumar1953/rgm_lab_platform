@@ -1,0 +1,60 @@
+NOTES
+- Text in {curly_braces} is filled by the app.
+- Text in [square brackets] is a layout note. Do not print it.
+- All other text must be printed exactly as written.
+
+==================== PAGE 1: TITLE ====================
+[Black text, all centred, matches title.jpeg]
+RGM
+COLLEGE OF ENGINEERING AND TECHNOLOGY
+AUTONOMOUS (ESTD. 1995)
+Accredited by NAAC OF UGC, New Delhi With A + Grade
+NANDYAL - 518501, KURNOOL DIST, (A.P.)
+(Affiliated to J.N.T. University Anantapur, Ananthapuram)
+[Logo]
+[Do not add "(ESTD-1995)" again if the logo file already has it]
+Subject {lab_name}
+[Double-line box]
+Name : {student_name}
+Branch : {branch}
+Year : {year_and_sem}
+Regd. No. {reg_no}
+[Do not print the stationery shop footer]
+
+==================== PAGE 2: CERTIFICATE ====================
+[Blue text, double blue border, faint logo watermark in the middle]
+RGM COLLEGE OF
+ENGINEERING AND TECHNOLOGY
+AUTONOMOUS
+(ESTD. 1995)
+Accredited by NAAC of UGC, New Delhi with ‘A’ Grade
+Nandyal - 518 501. Kurnool (Dist.) A.P.
+
+LABORATORY CERTIFICATE
+[Bold italic, underlined]
+
+[Dotted lines for the filled fields]
+This is certify that Mr. / Miss {student_name}
+Regd. No {reg_no} of {year} year {semester} has successfully
+completed the experiments in {lab_name} lab of the {branch}
+Branch prescribed by the RGMCET (Autonomous), Nandyal.
+for the academic year {academic_year}
+
+Signature of the Staff Member          Signature of the HOD
+Date ........................
+Signature of the Internal Examiner     Signature of the External Examiner
+[Leave signatures and date blank]
+
+==================== PAGE 3: INDEX ====================
+[Blue text, logo on the left of the heading]
+RGM COLLEGE OF ENGINEERING AND TECHNOLOGY
+(AUTONOMOUS)
+(ESTD-1995)
+Accredited by NAAC of UGC, New Delhi with ‘A’ Grade
+Nandyal - 518 501. Kurnool (Dist.) A.P.
+INDEX
+[Bold, underlined]
+
+Table columns:
+Sl. No. | Date | Name of the Experiment | Page No. | Marks | Remarks
+[One row per approved experiment. Leave Marks and Remarks blank]

@@ -1,10 +1,12 @@
 """FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
+import re
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from auth import (
@@ -17,6 +19,7 @@ from auth import (
 )
 from database import Base, SessionLocal, engine, get_db
 from models import Experiment, Submission, User, utc_now
+from record_pdf import build_record_pdf
 from runner import run_python_code
 from schemas import (
     ExperimentCreate,
@@ -65,6 +68,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -413,3 +417,40 @@ def review_submission(
     db.commit()
     db.refresh(sub)
     return _to_submission_out(sub)
+
+
+# --- Record PDF (Milestone 4, Stage 1) ---
+
+
+@app.get("/record/pdf")
+def download_record_pdf(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Generate and return the student's A4 lab record PDF (title, certificate, index)."""
+    rows = (
+        db.query(Submission, Experiment)
+        .join(Experiment, Submission.experiment_id == Experiment.id)
+        .filter(
+            Submission.student_id == student.id,
+            Submission.status == "approved",
+        )
+        .order_by(Experiment.number.asc())
+        .all()
+    )
+    approved_items = [
+        {"title": exp.title, "submitted_at": sub.submitted_at}
+        for sub, exp in rows
+    ]
+    pdf_bytes = build_record_pdf(
+        student_name=student.name,
+        reg_no=student.reg_no,
+        approved_items=approved_items,
+    )
+    safe_reg = re.sub(r"[^A-Za-z0-9_-]+", "_", student.reg_no).strip("_") or "student"
+    filename = f"lab_record_{safe_reg}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

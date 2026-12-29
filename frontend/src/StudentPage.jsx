@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { TOKEN_KEY, fetchExperiment, fetchExperiments } from "./api.js";
+import { TOKEN_KEY, downloadRecord, fetchExperiment, fetchExperiments } from "./api.js";
 import LabPage from "./LabPage.jsx";
 
 const STATUS_LABELS = {
@@ -13,6 +13,7 @@ export default function StudentPage({ user, onLogout }) {
   const [experiments, setExperiments] = useState([]);
   const [selectedExperiment, setSelectedExperiment] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState("");
 
   async function loadExperiments() {
@@ -51,6 +52,20 @@ export default function StudentPage({ user, onLogout }) {
     loadExperiments();
   }
 
+  async function handleDownloadRecord() {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    setDownloading(true);
+    setError("");
+    try {
+      await downloadRecord(token, user.reg_no);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   if (selectedExperiment) {
     return (
       <LabPage
@@ -79,7 +94,19 @@ export default function StudentPage({ user, onLogout }) {
       </header>
 
       <main className="content-container">
-        <h2 className="section-title">Lab Experiments</h2>
+        <div className="toolbar-row">
+          <h2 className="section-title" style={{ marginBottom: 0 }}>
+            Lab Experiments
+          </h2>
+          <button
+            type="button"
+            className="primary-sm-btn"
+            onClick={handleDownloadRecord}
+            disabled={downloading}
+          >
+            {downloading ? "Downloading..." : "Download Record"}
+          </button>
+        </div>
         {error && <div className="error">{error}</div>}
         {loading && <p className="muted-sm">Loading experiments...</p>}
 
