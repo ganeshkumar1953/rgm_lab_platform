@@ -537,7 +537,7 @@ def test_backup_creates_valid_copy(client: TestClient, tmp_path):
     with sqlite3.connect(str(dest)) as conn:
         user_count = conn.execute("SELECT count(*) FROM users").fetchone()[0]
         exp_count = conn.execute("SELECT count(*) FROM experiments").fetchone()[0]
-    assert user_count == 3
+    assert user_count == 4  # ADMIN001, FAC001, and 2 test students
     assert exp_count == 2
 
 
@@ -674,3 +674,336 @@ def test_oversized_request_payloads_rejected_with_422(client: TestClient):
         ).status_code
         == 422
     )
+
+
+# --- Backend Milestone 2A Tests: Admin & Classroom Management ---
+
+
+def test_admin_role_permissions(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    me_adm = client.get("/me", headers=adm)
+    assert me_adm.status_code == 200
+    assert me_adm.json()["role"] == "admin"
+
+    # Unauthenticated blocked
+    assert client.get("/admin/users").status_code in (401, 403)
+    assert client.get("/admin/labs").status_code in (401, 403)
+    assert client.get("/admin/batches").status_code in (401, 403)
+    assert client.get("/admin/assignments").status_code in (401, 403)
+
+    # Students and faculty blocked from admin routes
+    for headers in (stu, fac):
+        assert client.get("/admin/users", headers=headers).status_code == 403
+        assert client.get("/admin/labs", headers=headers).status_code == 403
+        assert client.get("/admin/batches", headers=headers).status_code == 403
+        assert client.get("/admin/assignments", headers=headers).status_code == 403
+        assert (
+            client.post(
+                "/admin/labs",
+                headers=headers,
+                json={
+                    "code": "CS301",
+                    "name": "ML Lab",
+                    "branch": "CSE",
+                    "year": "III",
+                    "semester": "I",
+                    "academic_year": "2026-27",
+                },
+            ).status_code
+            == 403
+        )
+
+    # Admin can list users by role, and cannot impersonate student/faculty-only routes
+    assert len(client.get("/admin/users?role=faculty", headers=adm).json()) == 1
+    assert len(client.get("/admin/users?role=student", headers=adm).json()) == 2
+    assert client.get("/admin/users?role=invalid", headers=adm).status_code == 400
+    assert client.get("/submissions", headers=adm).status_code == 403
+    assert client.get("/record/pdf", headers=adm).status_code == 403
+
+
+def test_admin_labs_and_batches_crud(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+
+    # Labs CRUD
+    lab_resp = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={
+            "code": "cs301",  # normalized to uppercase
+            "name": "Machine Learning Lab",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    )
+    assert lab_resp.status_code == 201, lab_resp.text
+    lab = lab_resp.json()
+    assert lab["code"] == "CS301"
+    assert lab["is_active"] is True
+
+    # Duplicate lab code rejected
+    dup_lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={
+            "code": "CS301",
+            "name": "Dup",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    )
+    assert dup_lab.status_code == 400
+
+    assert len(client.get("/admin/labs", headers=adm).json()) == 1
+    assert client.get(f"/admin/labs/{lab['id']}", headers=adm).json()["code"] == "CS301"
+
+    upd_lab = client.patch(
+        f"/admin/labs/{lab['id']}",
+        headers=adm,
+        json={"name": "Applied ML Lab", "is_active": False},
+    )
+    assert upd_lab.status_code == 200
+    assert upd_lab.json()["name"] == "Applied ML Lab"
+    assert upd_lab.json()["is_active"] is False
+    assert client.get("/admin/labs?active_only=true", headers=adm).json() == []
+
+    # Delete unassigned lab
+    assert client.delete(f"/admin/labs/{lab['id']}", headers=adm).status_code == 204
+    assert client.get(f"/admin/labs/{lab['id']}", headers=adm).status_code == 404
+
+    # Batches CRUD
+    batch_resp = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={
+            "name": "CSE-A",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    )
+    assert batch_resp.status_code == 201, batch_resp.text
+    batch = batch_resp.json()
+    assert batch["name"] == "CSE-A"
+
+    # Duplicate batch in same academic year rejected
+    assert (
+        client.post(
+            "/admin/batches",
+            headers=adm,
+            json={
+                "name": "CSE-A",
+                "branch": "CSE",
+                "year": "III",
+                "semester": "I",
+                "academic_year": "2026-27",
+            },
+        ).status_code
+        == 400
+    )
+
+    upd_batch = client.patch(
+        f"/admin/batches/{batch['id']}",
+        headers=adm,
+        json={"name": "CSE-A1"},
+    )
+    assert upd_batch.status_code == 200
+    assert upd_batch.json()["name"] == "CSE-A1"
+    assert client.delete(f"/admin/batches/{batch['id']}", headers=adm).status_code == 204
+
+
+def test_admin_faculty_assignments_and_invalid_cases(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    users = client.get("/admin/users", headers=adm).json()
+    fac_id = next(u["id"] for u in users if u["role"] == "faculty")
+    stu_id = next(u["id"] for u in users if u["role"] == "student")
+    adm_id = next(u["id"] for u in users if u["role"] == "admin")
+
+    lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={
+            "code": "CS301",
+            "name": "Machine Learning Lab",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    ).json()
+    batch = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={
+            "name": "CSE-A",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    ).json()
+
+    # Invalid role assignments rejected
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": stu_id, "lab_id": lab["id"], "batch_id": batch["id"]},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": adm_id, "lab_id": lab["id"], "batch_id": batch["id"]},
+        ).status_code
+        == 400
+    )
+
+    # Non-existent references rejected with 404
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": 99999, "lab_id": lab["id"], "batch_id": batch["id"]},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": fac_id, "lab_id": 99999, "batch_id": batch["id"]},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": fac_id, "lab_id": lab["id"], "batch_id": 99999},
+        ).status_code
+        == 404
+    )
+
+    # Valid assignment succeeds
+    a_resp = client.post(
+        "/admin/assignments",
+        headers=adm,
+        json={"faculty_id": fac_id, "lab_id": lab["id"], "batch_id": batch["id"]},
+    )
+    assert a_resp.status_code == 201, a_resp.text
+    assignment = a_resp.json()
+    assert assignment["faculty_reg_no"] == "FAC001"
+    assert assignment["lab_code"] == "CS301"
+    assert assignment["batch_name"] == "CSE-A"
+
+    # Duplicate assignment rejected
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": fac_id, "lab_id": lab["id"], "batch_id": batch["id"]},
+        ).status_code
+        == 400
+    )
+
+    # Cannot delete lab or batch while assigned (409 Conflict)
+    assert client.delete(f"/admin/labs/{lab['id']}", headers=adm).status_code == 409
+    assert client.delete(f"/admin/batches/{batch['id']}", headers=adm).status_code == 409
+
+    # Filtering works
+    filtered = client.get(
+        f"/admin/assignments?faculty_id={fac_id}&lab_id={lab['id']}&batch_id={batch['id']}&active_only=true",
+        headers=adm,
+    )
+    assert filtered.status_code == 200
+    assert len(filtered.json()) == 1
+
+    # Deactivate assignment
+    deact = client.patch(
+        f"/admin/assignments/{assignment['id']}",
+        headers=adm,
+        json={"is_active": False},
+    )
+    assert deact.status_code == 200
+    assert deact.json()["is_active"] is False
+    assert client.get("/admin/assignments?active_only=true", headers=adm).json() == []
+
+    # Inactive lab cannot receive new assignments
+    inactive_lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={
+            "code": "CS302",
+            "name": "Old Lab",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "I",
+            "academic_year": "2026-27",
+        },
+    ).json()
+    client.patch(f"/admin/labs/{inactive_lab['id']}", headers=adm, json={"is_active": False})
+    assert (
+        client.post(
+            "/admin/assignments",
+            headers=adm,
+            json={"faculty_id": fac_id, "lab_id": inactive_lab["id"], "batch_id": batch["id"]},
+        ).status_code
+        == 400
+    )
+
+    # Delete assignment then lab/batch can be deleted
+    assert client.delete(f"/admin/assignments/{assignment['id']}", headers=adm).status_code == 204
+    assert client.delete(f"/admin/labs/{lab['id']}", headers=adm).status_code == 204
+    assert client.delete(f"/admin/batches/{batch['id']}", headers=adm).status_code == 204
+
+
+def test_migration_adds_admin_role_preserving_existing_users(tmp_path):
+    """Legacy `users` CHECK constraint without 'admin' migrates cleanly without losing rows."""
+    import sqlite3
+
+    db_file = tmp_path / "legacy_roles.db"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                name VARCHAR NOT NULL,
+                reg_no VARCHAR NOT NULL UNIQUE,
+                password_hash VARCHAR NOT NULL,
+                role VARCHAR NOT NULL,
+                CONSTRAINT ck_users_role CHECK (role IN ('student', 'faculty'))
+            )
+            """
+        )
+        conn.execute("INSERT INTO users VALUES (1, 'Dr. A', 'FAC001', 'h', 'faculty')")
+        conn.execute("INSERT INTO users VALUES (2, 'Stu A', '24091A0501', 'h', 'student')")
+        conn.commit()
+
+    legacy_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=legacy_engine)
+    orig_engine = main.engine
+    main.engine = legacy_engine
+    try:
+        main._migrate_db()
+        main._migrate_db()  # Idempotent
+    finally:
+        main.engine = orig_engine
+        legacy_engine.dispose()
+
+    with sqlite3.connect(str(db_file)) as conn:
+        # Inserting an admin row must now succeed
+        conn.execute("INSERT INTO users VALUES (3, 'Admin', 'ADMIN001', 'h', 'admin')")
+        conn.commit()
+        rows = conn.execute("SELECT id, reg_no, role FROM users ORDER BY id").fetchall()
+        assert rows == [(1, "FAC001", "faculty"), (2, "24091A0501", "student"), (3, "ADMIN001", "admin")]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

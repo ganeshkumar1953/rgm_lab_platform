@@ -1,12 +1,20 @@
 """Seed initial sample users and 2 standard-library ML experiments."""
 
+import os
+
 from sqlalchemy.orm import Session
 
 from auth import hash_password
 from models import Experiment, User
 
-# Only seed the faculty account; students are imported via import_students.py
+# Seed admin and default faculty accounts; students are imported via import_students.py
 SEED_USERS = [
+    {
+        "name": "System Admin",
+        "reg_no": "ADMIN001",
+        "password": os.getenv("ADMIN_DEFAULT_PASSWORD", "admin123"),
+        "role": "admin",
+    },
     {
         "name": "Dr. Priya Nair",
         "reg_no": "FAC001",

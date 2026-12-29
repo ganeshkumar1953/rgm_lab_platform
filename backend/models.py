@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -23,18 +24,73 @@ def utc_now() -> datetime:
 
 
 class User(Base):
-    """Represents a student or faculty user."""
+    """Represents an admin, faculty, or student user."""
 
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("role IN ('student', 'faculty')", name="ck_users_role"),
+        CheckConstraint("role IN ('admin', 'student', 'faculty')", name="ck_users_role"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     reg_no = Column(String, unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)
-    role = Column(String, nullable=False)  # "student" or "faculty"
+    role = Column(String, nullable=False)  # "admin", "student", or "faculty"
+
+
+class Lab(Base):
+    """Laboratory subject managed by admins."""
+
+    __tablename__ = "labs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String, unique=True, index=True, nullable=False)
+    name = Column(String, nullable=False)
+    branch = Column(String, nullable=False)
+    year = Column(String, nullable=False)
+    semester = Column(String, nullable=False)
+    academic_year = Column(String, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class Batch(Base):
+    """Student batch / section for an academic term."""
+
+    __tablename__ = "batches"
+    __table_args__ = (
+        UniqueConstraint("name", "academic_year", name="uq_batch_name_year"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False, index=True)
+    branch = Column(String, nullable=False)
+    year = Column(String, nullable=False)
+    semester = Column(String, nullable=False)
+    academic_year = Column(String, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class FacultyAssignment(Base):
+    """Maps a faculty member to a lab and batch/section."""
+
+    __tablename__ = "faculty_assignments"
+    __table_args__ = (
+        UniqueConstraint(
+            "faculty_id",
+            "lab_id",
+            "batch_id",
+            name="uq_faculty_lab_batch",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    faculty_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=False, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False, index=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    assigned_at = Column(DateTime, nullable=False, default=utc_now)
 
 
 class Experiment(Base):

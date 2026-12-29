@@ -36,7 +36,7 @@ class UserOut(BaseModel):
     id: int
     name: str
     reg_no: str
-    role: Literal["student", "faculty"]
+    role: Literal["admin", "student", "faculty"]
 
 
 class RunCodeRequest(BaseModel):
@@ -165,3 +165,115 @@ class SubmissionReviewRequest(BaseModel):
 
     status: Literal["approved", "changes_requested"]
     comment: str = Field("", max_length=MAX_COMMENT_CHARS)
+
+
+# --- Admin & Classroom Management Schemas ---
+
+
+class LabCreate(BaseModel):
+    """Payload for POST /admin/labs (admin only)."""
+
+    code: str = Field(..., min_length=1, max_length=32)
+    name: str = Field(..., min_length=1, max_length=150)
+    branch: str = Field(..., min_length=1, max_length=50)
+    year: str = Field(..., min_length=1, max_length=20)
+    semester: str = Field(..., min_length=1, max_length=20)
+    academic_year: str = Field(..., min_length=1, max_length=20)
+
+
+class LabUpdate(BaseModel):
+    """Payload for PATCH /admin/labs/{lab_id} (admin only)."""
+
+    code: Optional[str] = Field(None, min_length=1, max_length=32)
+    name: Optional[str] = Field(None, min_length=1, max_length=150)
+    branch: Optional[str] = Field(None, min_length=1, max_length=50)
+    year: Optional[str] = Field(None, min_length=1, max_length=20)
+    semester: Optional[str] = Field(None, min_length=1, max_length=20)
+    academic_year: Optional[str] = Field(None, min_length=1, max_length=20)
+    is_active: Optional[bool] = None
+
+
+class LabOut(BaseModel):
+    """Lab representation returned by admin endpoints."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    code: str
+    name: str
+    branch: str
+    year: str
+    semester: str
+    academic_year: str
+    is_active: bool
+    created_at: datetime
+
+
+class BatchCreate(BaseModel):
+    """Payload for POST /admin/batches (admin only)."""
+
+    name: str = Field(..., min_length=1, max_length=50)
+    branch: str = Field(..., min_length=1, max_length=50)
+    year: str = Field(..., min_length=1, max_length=20)
+    semester: str = Field(..., min_length=1, max_length=20)
+    academic_year: str = Field(..., min_length=1, max_length=20)
+
+
+class BatchUpdate(BaseModel):
+    """Payload for PATCH /admin/batches/{batch_id} (admin only)."""
+
+    name: Optional[str] = Field(None, min_length=1, max_length=50)
+    branch: Optional[str] = Field(None, min_length=1, max_length=50)
+    year: Optional[str] = Field(None, min_length=1, max_length=20)
+    semester: Optional[str] = Field(None, min_length=1, max_length=20)
+    academic_year: Optional[str] = Field(None, min_length=1, max_length=20)
+    is_active: Optional[bool] = None
+
+
+class BatchOut(BaseModel):
+    """Batch/Section representation returned by admin endpoints."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    branch: str
+    year: str
+    semester: str
+    academic_year: str
+    is_active: bool
+    created_at: datetime
+
+
+class FacultyAssignmentCreate(BaseModel):
+    """Payload for POST /admin/assignments (admin only)."""
+
+    faculty_id: int = Field(..., ge=1)
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+
+
+class FacultyAssignmentUpdate(BaseModel):
+    """Payload for PATCH /admin/assignments/{assignment_id} (admin only)."""
+
+    faculty_id: Optional[int] = Field(None, ge=1)
+    lab_id: Optional[int] = Field(None, ge=1)
+    batch_id: Optional[int] = Field(None, ge=1)
+    is_active: Optional[bool] = None
+
+
+class FacultyAssignmentOut(BaseModel):
+    """Enriched faculty assignment representation."""
+
+    id: int
+    faculty_id: int
+    faculty_name: str
+    faculty_reg_no: str
+    lab_id: int
+    lab_code: str
+    lab_name: str
+    batch_id: int
+    batch_name: str
+    academic_year: str
+    is_active: bool
+    assigned_at: datetime

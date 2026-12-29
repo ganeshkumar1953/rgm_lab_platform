@@ -14,12 +14,22 @@ from sqlalchemy.orm import Session
 from auth import (
     create_access_token,
     get_current_user,
+    require_admin,
     require_faculty,
     require_student,
     verify_password,
 )
 from database import Base, SessionLocal, engine, get_db
-from models import Experiment, Submission, SubmissionVersion, User, utc_now
+from models import (
+    Batch,
+    Experiment,
+    FacultyAssignment,
+    Lab,
+    Submission,
+    SubmissionVersion,
+    User,
+    utc_now,
+)
 from record_pdf import build_record_pdf
 from runner import (
     SandboxUnavailableError,
@@ -27,11 +37,20 @@ from runner import (
     run_python_code,
 )
 from schemas import (
+    BatchCreate,
+    BatchOut,
+    BatchUpdate,
     ExperimentCreate,
     ExperimentDateUpdate,
     ExperimentDetailOut,
     ExperimentSummaryOut,
+    FacultyAssignmentCreate,
+    FacultyAssignmentOut,
+    FacultyAssignmentUpdate,
     FacultySubmissionOut,
+    LabCreate,
+    LabOut,
+    LabUpdate,
     LoginRequest,
     RunCodeRequest,
     RunCodeResponse,
@@ -45,9 +64,60 @@ from schemas import (
 from seed import seed_experiments, seed_users
 
 
+def _migrate_users_role_constraint() -> None:
+    """Rebuild SQLite `users` table if its CHECK constraint lacks the 'admin' role."""
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'")
+        ).fetchone()
+        if not row or not row[0] or "'admin'" in row[0]:
+            return
+
+    # Disable foreign_keys outside transaction so dropping `users` doesn't cascade/fail
+    raw_conn = engine.raw_connection()
+    try:
+        cur = raw_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=OFF")
+        cur.execute("BEGIN")
+        try:
+            cur.execute(
+                """
+                CREATE TABLE users_new (
+                    id INTEGER NOT NULL PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    reg_no VARCHAR NOT NULL UNIQUE,
+                    password_hash VARCHAR NOT NULL,
+                    role VARCHAR NOT NULL,
+                    CONSTRAINT ck_users_role CHECK (role IN ('admin', 'student', 'faculty'))
+                )
+                """
+            )
+            cur.execute(
+                "INSERT INTO users_new (id, name, reg_no, password_hash, role) "
+                "SELECT id, name, reg_no, password_hash, role FROM users"
+            )
+            cur.execute("DROP TABLE users")
+            cur.execute("ALTER TABLE users_new RENAME TO users")
+            cur.execute("CREATE INDEX IF NOT EXISTS ix_users_id ON users (id)")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_reg_no ON users (reg_no)")
+            cur.execute("COMMIT")
+        except Exception:
+            cur.execute("ROLLBACK")
+            raise
+        finally:
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+    finally:
+        raw_conn.close()
+
+
 def _migrate_db() -> None:
     """Apply safe, idempotent schema and data updates without losing existing rows."""
     from sqlalchemy import text
+
+    _migrate_users_role_constraint()
 
     with engine.begin() as conn:
         cols = [
@@ -813,3 +883,500 @@ def download_record_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# --- Admin & Classroom Management (Milestone 2A) ---
+
+
+def _to_assignment_out(
+    assignment: FacultyAssignment,
+    faculty: User,
+    lab: Lab,
+    batch: Batch,
+) -> FacultyAssignmentOut:
+    return FacultyAssignmentOut(
+        id=assignment.id,
+        faculty_id=assignment.faculty_id,
+        faculty_name=faculty.name,
+        faculty_reg_no=faculty.reg_no,
+        lab_id=assignment.lab_id,
+        lab_code=lab.code,
+        lab_name=lab.name,
+        batch_id=assignment.batch_id,
+        batch_name=batch.name,
+        academic_year=batch.academic_year,
+        is_active=assignment.is_active,
+        assigned_at=assignment.assigned_at,
+    )
+
+
+@app.get("/admin/users", response_model=list[UserOut])
+def admin_list_users(
+    role: Optional[str] = Query(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List users (optionally filtered by role) for admin management."""
+    query = db.query(User)
+    if role is not None:
+        if role not in ("admin", "faculty", "student"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid role filter. Use admin, faculty, or student.",
+            )
+        query = query.filter(User.role == role)
+    return query.order_by(User.role.asc(), User.reg_no.asc()).all()
+
+
+# Labs CRUD
+
+
+@app.post("/admin/labs", response_model=LabOut, status_code=status.HTTP_201_CREATED)
+def admin_create_lab(
+    payload: LabCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a new lab subject (admin only)."""
+    code = payload.code.strip().upper()
+    if db.query(Lab).filter(Lab.code == code).first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Lab code '{code}' already exists",
+        )
+    lab = Lab(
+        code=code,
+        name=payload.name.strip(),
+        branch=payload.branch.strip(),
+        year=payload.year.strip(),
+        semester=payload.semester.strip(),
+        academic_year=payload.academic_year.strip(),
+    )
+    db.add(lab)
+    db.commit()
+    db.refresh(lab)
+    return lab
+
+
+@app.get("/admin/labs", response_model=list[LabOut])
+def admin_list_labs(
+    active_only: bool = Query(default=False),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List all labs (admin only)."""
+    query = db.query(Lab)
+    if active_only:
+        query = query.filter(Lab.is_active.is_(True))
+    return query.order_by(Lab.code.asc()).all()
+
+
+@app.get("/admin/labs/{lab_id}", response_model=LabOut)
+def admin_get_lab(
+    lab_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Fetch a single lab by id (admin only)."""
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
+    return lab
+
+
+@app.patch("/admin/labs/{lab_id}", response_model=LabOut)
+def admin_update_lab(
+    lab_id: int,
+    payload: LabUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Update a lab's details or active state (admin only)."""
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
+
+    if payload.code is not None:
+        new_code = payload.code.strip().upper()
+        conflict = db.query(Lab).filter(Lab.code == new_code, Lab.id != lab.id).first()
+        if conflict is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Lab code '{new_code}' already exists",
+            )
+        lab.code = new_code
+    if payload.name is not None:
+        lab.name = payload.name.strip()
+    if payload.branch is not None:
+        lab.branch = payload.branch.strip()
+    if payload.year is not None:
+        lab.year = payload.year.strip()
+    if payload.semester is not None:
+        lab.semester = payload.semester.strip()
+    if payload.academic_year is not None:
+        lab.academic_year = payload.academic_year.strip()
+    if payload.is_active is not None:
+        lab.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(lab)
+    return lab
+
+
+@app.delete("/admin/labs/{lab_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_lab(
+    lab_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete a lab if no faculty assignments reference it (admin only)."""
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
+
+    has_assignments = (
+        db.query(FacultyAssignment).filter(FacultyAssignment.lab_id == lab.id).first()
+        is not None
+    )
+    if has_assignments:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete lab with existing faculty assignments. Deactivate it instead.",
+        )
+
+    db.delete(lab)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# Batches / Sections CRUD
+
+
+@app.post("/admin/batches", response_model=BatchOut, status_code=status.HTTP_201_CREATED)
+def admin_create_batch(
+    payload: BatchCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a new batch/section (admin only)."""
+    name = payload.name.strip()
+    academic_year = payload.academic_year.strip()
+    existing = (
+        db.query(Batch)
+        .filter(Batch.name == name, Batch.academic_year == academic_year)
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch '{name}' already exists for academic year '{academic_year}'",
+        )
+    batch = Batch(
+        name=name,
+        branch=payload.branch.strip(),
+        year=payload.year.strip(),
+        semester=payload.semester.strip(),
+        academic_year=academic_year,
+    )
+    db.add(batch)
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+@app.get("/admin/batches", response_model=list[BatchOut])
+def admin_list_batches(
+    active_only: bool = Query(default=False),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List all batches/sections (admin only)."""
+    query = db.query(Batch)
+    if active_only:
+        query = query.filter(Batch.is_active.is_(True))
+    return query.order_by(Batch.academic_year.desc(), Batch.name.asc()).all()
+
+
+@app.get("/admin/batches/{batch_id}", response_model=BatchOut)
+def admin_get_batch(
+    batch_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Fetch a single batch/section by id (admin only)."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+    return batch
+
+
+@app.patch("/admin/batches/{batch_id}", response_model=BatchOut)
+def admin_update_batch(
+    batch_id: int,
+    payload: BatchUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Update a batch/section's details or active state (admin only)."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+
+    new_name = payload.name.strip() if payload.name is not None else batch.name
+    new_year = (
+        payload.academic_year.strip()
+        if payload.academic_year is not None
+        else batch.academic_year
+    )
+    conflict = (
+        db.query(Batch)
+        .filter(
+            Batch.name == new_name,
+            Batch.academic_year == new_year,
+            Batch.id != batch.id,
+        )
+        .first()
+    )
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch '{new_name}' already exists for academic year '{new_year}'",
+        )
+
+    batch.name = new_name
+    batch.academic_year = new_year
+    if payload.branch is not None:
+        batch.branch = payload.branch.strip()
+    if payload.year is not None:
+        batch.year = payload.year.strip()
+    if payload.semester is not None:
+        batch.semester = payload.semester.strip()
+    if payload.is_active is not None:
+        batch.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
+@app.delete("/admin/batches/{batch_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_batch(
+    batch_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete a batch if no faculty assignments reference it (admin only)."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+
+    has_assignments = (
+        db.query(FacultyAssignment).filter(FacultyAssignment.batch_id == batch.id).first()
+        is not None
+    )
+    if has_assignments:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete batch with existing faculty assignments. Deactivate it instead.",
+        )
+
+    db.delete(batch)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# Faculty Assignments CRUD
+
+
+def _validate_assignment_refs(
+    db: Session,
+    faculty_id: int,
+    lab_id: int,
+    batch_id: int,
+) -> tuple[User, Lab, Batch]:
+    """Validate that faculty user, lab, and batch exist and can be assigned."""
+    faculty = db.query(User).filter(User.id == faculty_id).first()
+    if faculty is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Faculty user not found",
+        )
+    if faculty.role != "faculty":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assigned user must have the faculty role",
+        )
+
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
+    if not lab.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot assign an inactive lab",
+        )
+
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+    if not batch.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot assign an inactive batch",
+        )
+
+    return faculty, lab, batch
+
+
+@app.post(
+    "/admin/assignments",
+    response_model=FacultyAssignmentOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_assignment(
+    payload: FacultyAssignmentCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign a faculty member to a lab and batch (admin only)."""
+    faculty, lab, batch = _validate_assignment_refs(
+        db,
+        payload.faculty_id,
+        payload.lab_id,
+        payload.batch_id,
+    )
+    existing = (
+        db.query(FacultyAssignment)
+        .filter(
+            FacultyAssignment.faculty_id == faculty.id,
+            FacultyAssignment.lab_id == lab.id,
+            FacultyAssignment.batch_id == batch.id,
+        )
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This faculty assignment already exists",
+        )
+
+    assignment = FacultyAssignment(
+        faculty_id=faculty.id,
+        lab_id=lab.id,
+        batch_id=batch.id,
+    )
+    db.add(assignment)
+    db.commit()
+    db.refresh(assignment)
+    return _to_assignment_out(assignment, faculty, lab, batch)
+
+
+@app.get("/admin/assignments", response_model=list[FacultyAssignmentOut])
+def admin_list_assignments(
+    faculty_id: Optional[int] = Query(default=None),
+    lab_id: Optional[int] = Query(default=None),
+    batch_id: Optional[int] = Query(default=None),
+    active_only: bool = Query(default=False),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List faculty assignments with optional filters (admin only)."""
+    query = (
+        db.query(FacultyAssignment, User, Lab, Batch)
+        .join(User, FacultyAssignment.faculty_id == User.id)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .join(Batch, FacultyAssignment.batch_id == Batch.id)
+    )
+    if faculty_id is not None:
+        query = query.filter(FacultyAssignment.faculty_id == faculty_id)
+    if lab_id is not None:
+        query = query.filter(FacultyAssignment.lab_id == lab_id)
+    if batch_id is not None:
+        query = query.filter(FacultyAssignment.batch_id == batch_id)
+    if active_only:
+        query = query.filter(FacultyAssignment.is_active.is_(True))
+
+    rows = query.order_by(FacultyAssignment.assigned_at.desc()).all()
+    return [_to_assignment_out(a, f, l, b) for a, f, l, b in rows]
+
+
+@app.patch("/admin/assignments/{assignment_id}", response_model=FacultyAssignmentOut)
+def admin_update_assignment(
+    assignment_id: int,
+    payload: FacultyAssignmentUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Update a faculty assignment or toggle active status (admin only)."""
+    assignment = (
+        db.query(FacultyAssignment)
+        .filter(FacultyAssignment.id == assignment_id)
+        .first()
+    )
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Faculty assignment not found",
+        )
+
+    new_faculty_id = (
+        payload.faculty_id if payload.faculty_id is not None else assignment.faculty_id
+    )
+    new_lab_id = payload.lab_id if payload.lab_id is not None else assignment.lab_id
+    new_batch_id = (
+        payload.batch_id if payload.batch_id is not None else assignment.batch_id
+    )
+
+    faculty, lab, batch = _validate_assignment_refs(
+        db,
+        new_faculty_id,
+        new_lab_id,
+        new_batch_id,
+    )
+    conflict = (
+        db.query(FacultyAssignment)
+        .filter(
+            FacultyAssignment.faculty_id == faculty.id,
+            FacultyAssignment.lab_id == lab.id,
+            FacultyAssignment.batch_id == batch.id,
+            FacultyAssignment.id != assignment.id,
+        )
+        .first()
+    )
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This faculty assignment already exists",
+        )
+
+    assignment.faculty_id = faculty.id
+    assignment.lab_id = lab.id
+    assignment.batch_id = batch.id
+    if payload.is_active is not None:
+        assignment.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(assignment)
+    return _to_assignment_out(assignment, faculty, lab, batch)
+
+
+@app.delete("/admin/assignments/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_assignment(
+    assignment_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Remove a faculty assignment (admin only)."""
+    assignment = (
+        db.query(FacultyAssignment)
+        .filter(FacultyAssignment.id == assignment_id)
+        .first()
+    )
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Faculty assignment not found",
+        )
+    db.delete(assignment)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
