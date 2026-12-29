@@ -1,12 +1,13 @@
 """FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
+import asyncio
 import re
 import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
@@ -28,6 +29,12 @@ from datasets import (
     resolve_dataset_path,
     save_dataset_bytes,
     validate_dataset_content,
+)
+from exec_queue import (
+    JobConflictError,
+    QueueFullError,
+    UserConcurrencyLimitError,
+    execution_queue,
 )
 from models import (
     Batch,
@@ -69,10 +76,12 @@ from schemas import (
     FacultyAssignmentOut,
     FacultyAssignmentUpdate,
     FacultySubmissionOut,
+    JobStatusOut,
     LabCreate,
     LabOut,
     LabUpdate,
     LoginRequest,
+    QueueStatusOut,
     RosterImportResponse,
     RunCodeRequest,
     RunCodeResponse,
@@ -234,6 +243,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     _migrate_db()
     cleanup_abandoned_containers()
+    execution_queue.ensure_started()
     db = SessionLocal()
     try:
         seed_users(db)
@@ -241,6 +251,7 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
     yield
+    execution_queue.shutdown()
 
 
 app = FastAPI(title="College Lab Platform API", lifespan=lifespan)
@@ -531,22 +542,142 @@ def _resolve_dataset_mounts(
     return mounts
 
 
-@app.post("/run", response_model=RunCodeResponse)
-def run_code(
-    payload: RunCodeRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Run Python code inside the isolated Docker sandbox (15s timeout)."""
-    dataset_mounts = _resolve_dataset_mounts(db, current_user, payload.dataset_ids)
+async def _execute_via_queue(
+    request: Request,
+    user_id: int,
+    code: str,
+    dataset_mounts: list[str],
+) -> dict:
+    """Submit a run to the bounded execution queue, cancelling on client disconnect."""
     try:
-        result = run_python_code(payload.code, dataset_mounts=dataset_mounts)
+        job = execution_queue.submit(
+            user_id=user_id,
+            code=code,
+            dataset_mounts=dataset_mounts,
+        )
+    except (QueueFullError, UserConcurrencyLimitError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     except SandboxUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+
+    while not job.done_event.is_set():
+        if await request.is_disconnected():
+            try:
+                execution_queue.cancel_job(job.job_id)
+            except JobConflictError:
+                pass
+            raise HTTPException(
+                status_code=499,
+                detail="Client disconnected; execution cancelled.",
+            )
+        await asyncio.sleep(0.05)
+
+    if job.status == "completed" and job.result is not None:
+        return job.result
+    if job.status == "cancelled":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=job.error or "Execution was cancelled.",
         )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=job.error or "Code execution service is unavailable.",
+    )
+
+
+@app.post("/run", response_model=RunCodeResponse)
+async def run_code(
+    payload: RunCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run Python code inside the isolated Docker sandbox via the bounded queue."""
+    dataset_mounts = _resolve_dataset_mounts(db, current_user, payload.dataset_ids)
+    result = await _execute_via_queue(
+        request=request,
+        user_id=current_user.id,
+        code=payload.code,
+        dataset_mounts=dataset_mounts,
+    )
     return RunCodeResponse(**result)
+
+
+@app.get("/queue/status", response_model=QueueStatusOut)
+def get_queue_status(current_user: User = Depends(get_current_user)):
+    """Return current execution queue utilization and limits."""
+    return QueueStatusOut(**execution_queue.get_status_snapshot())
+
+
+@app.get("/jobs/{job_id}", response_model=JobStatusOut)
+def get_job_status(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """Fetch status of an execution job (owner or admin only)."""
+    job = execution_queue.get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        )
+    if job.user_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only view your own execution jobs",
+        )
+    return JobStatusOut(
+        job_id=job.job_id,
+        status=job.status,
+        queue_position=execution_queue.get_queue_position(job.job_id),
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        error=job.error,
+        result=RunCodeResponse(**job.result) if job.result is not None else None,
+    )
+
+
+@app.post("/jobs/{job_id}/cancel", response_model=JobStatusOut)
+def cancel_job(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """Cancel a queued or running execution job (owner or admin only)."""
+    existing = execution_queue.get_job(job_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        )
+    if existing.user_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only cancel your own execution jobs",
+        )
+    try:
+        job = execution_queue.cancel_job(job_id)
+    except JobConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    return JobStatusOut(
+        job_id=job.job_id,
+        status=job.status,
+        queue_position=None,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        error=job.error,
+        result=RunCodeResponse(**job.result) if job.result is not None else None,
+    )
 
 
 # --- Experiments ---
@@ -1165,9 +1296,10 @@ def delete_dataset(
 
 
 @app.post("/experiments/{experiment_id}/submit", response_model=SubmissionOut)
-def submit_experiment(
+async def submit_experiment(
     experiment_id: int,
     payload: SubmissionCreate,
+    request: Request,
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
@@ -1188,14 +1320,13 @@ def submit_experiment(
         db, student, payload.dataset_ids, experiment_id=exp.id
     )
 
-    # Backend executes the code itself in Docker; abort with 503 if unavailable
-    try:
-        run_result = run_python_code(payload.code, dataset_mounts=dataset_mounts)
-    except SandboxUnavailableError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        )
+    # Backend executes the code itself via the bounded queue; abort if unavailable/cancelled
+    run_result = await _execute_via_queue(
+        request=request,
+        user_id=student.id,
+        code=payload.code,
+        dataset_mounts=dataset_mounts,
+    )
     now = utc_now()
 
     sub = (

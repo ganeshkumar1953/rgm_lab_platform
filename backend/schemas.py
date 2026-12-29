@@ -55,6 +55,29 @@ class RunCodeResponse(BaseModel):
     exit_code: int
 
 
+class JobStatusOut(BaseModel):
+    """Execution job state and optional result/error."""
+
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    queue_position: Optional[int] = None
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    error: Optional[str] = None
+    result: Optional[RunCodeResponse] = None
+
+
+class QueueStatusOut(BaseModel):
+    """Current execution queue capacity and utilization."""
+
+    running_count: int
+    queued_count: int
+    max_concurrent: int
+    max_queue_size: int
+    max_active_per_user: int
+
+
 class ExperimentCreate(BaseModel):
     """Payload for POST /experiments (faculty only)."""
 

@@ -15,7 +15,8 @@ Currently includes:
 - **No network access** (`--network none`), **non-root** user (`65534:65534`), **read-only** root filesystem and `/code` mount, small `noexec,nosuid` `/tmp` tmpfs (`64m`).
 - **Resources:** `512 MB` RAM (no swap), `1` CPU core, `64` PIDs limit, `15s` wall-clock timeout, single-threaded BLAS/OpenMP.
 - **Output cap:** `stdout` and `stderr` are streamed and capped at `100 KB` each (with a truncation note).
-- **Concurrency & cleanup:** At most `3` concurrent containers; extra runs wait. Containers are removed after each run (including on timeout), and abandoned `lab-run-*` containers are cleaned up on server startup.
+- **Concurrency, queue & cleanup:** Bounded in-memory execution queue with per-user round-robin fairness: max `3` concurrent containers (`EXEC_MAX_CONCURRENT`), max `20` waiting jobs (`EXEC_MAX_QUEUE_SIZE`), and max `2` active/queued jobs per user (`EXEC_MAX_ACTIVE_PER_USER`), rejecting overflow with HTTP `429`. Client disconnection or `POST /jobs/{id}/cancel` terminates and removes active containers. Containers are always removed after each run (including on timeout), and abandoned `lab-run-*` containers are cleaned up on server startup.
+  - *In-memory queue limitations:* Queue state and job history are lost on server restart, and limits apply per backend process (run `uvicorn` with a single worker unless a distributed queue is added later).
 - **Failure handling:** Never falls back to executing code on the host. Returns HTTP `503 Service Unavailable` when Docker is unavailable and never saves daemon errors as submissions.
 
 ## Database & Important Notes

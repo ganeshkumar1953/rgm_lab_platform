@@ -23,6 +23,7 @@ import logging
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -214,6 +215,8 @@ def _validate_dataset_mount_arg(mount_arg: str) -> str:
 def run_python_code(
     code: str,
     dataset_mounts: Optional[list[str]] = None,
+    container_name: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
     """Execute Python code inside an isolated Docker container (no host fallback).
 
@@ -223,137 +226,158 @@ def run_python_code(
         _validate_dataset_mount_arg(m) for m in (dataset_mounts or [])
     ]
 
-    # Detect Docker availability before queuing/starting execution
+    # Detect Docker availability before starting container
     check_docker_available()
 
-    # Wait here if 3 containers are already running
-    with _run_semaphore:
+    if container_name is None:
         container_name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+    elif not container_name.startswith(CONTAINER_PREFIX):
+        raise ValueError("Container name must start with lab-run-.")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            script_path = Path(temp_dir) / "main.py"
-            script_path.write_text(code, encoding="utf-8")
-            # Ensure non-root container user can read the mounted script
-            script_path.chmod(0o644)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        script_path = Path(temp_dir) / "main.py"
+        script_path.write_text(code, encoding="utf-8")
+        # Ensure non-root container user can read the mounted script
+        script_path.chmod(0o644)
 
-            volume_args = [
-                "--volume",
-                f"{Path(temp_dir).resolve()}:/code:ro",
-            ]
-            for mount_arg in validated_mounts:
-                volume_args.extend(["--volume", mount_arg])
+        volume_args = [
+            "--volume",
+            f"{Path(temp_dir).resolve()}:/code:ro",
+        ]
+        for mount_arg in validated_mounts:
+            volume_args.extend(["--volume", mount_arg])
 
-            docker_cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "--name",
-                container_name,
-                "--network",
-                "none",
-                "--memory",
-                MEMORY_LIMIT,
-                "--memory-swap",
-                MEMORY_LIMIT,
-                "--cpus",
-                CPU_LIMIT,
-                "--pids-limit",
-                PIDS_LIMIT,
-                "--user",
-                NON_ROOT_USER,
-                "--read-only",
-                "--tmpfs",
-                "/tmp:rw,noexec,nosuid,size=64m",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                *volume_args,
-                "--workdir",
-                "/code",
-                "-e",
-                "PYTHONDONTWRITEBYTECODE=1",
-                "-e",
-                "MPLBACKEND=Agg",
-                "-e",
-                "MPLCONFIGDIR=/tmp/matplotlib",
-                "-e",
-                "HOME=/tmp",
-                "-e",
-                "OPENBLAS_NUM_THREADS=1",
-                "-e",
-                "OMP_NUM_THREADS=1",
-                "-e",
-                "MKL_NUM_THREADS=1",
-                DOCKER_IMAGE,
-                "python",
-                "-u",
-                "/code/main.py",
-            ]
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network",
+            "none",
+            "--memory",
+            MEMORY_LIMIT,
+            "--memory-swap",
+            MEMORY_LIMIT,
+            "--cpus",
+            CPU_LIMIT,
+            "--pids-limit",
+            PIDS_LIMIT,
+            "--user",
+            NON_ROOT_USER,
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            *volume_args,
+            "--workdir",
+            "/code",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "MPLBACKEND=Agg",
+            "-e",
+            "MPLCONFIGDIR=/tmp/matplotlib",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "OPENBLAS_NUM_THREADS=1",
+            "-e",
+            "OMP_NUM_THREADS=1",
+            "-e",
+            "MKL_NUM_THREADS=1",
+            DOCKER_IMAGE,
+            "python",
+            "-u",
+            "/code/main.py",
+        ]
 
-            stdout_res: dict = {"bytes": b"", "truncated": False}
-            stderr_res: dict = {"bytes": b"", "truncated": False}
-            timed_out = False
-            proc = None
+        stdout_res: dict = {"bytes": b"", "truncated": False}
+        stderr_res: dict = {"bytes": b"", "truncated": False}
+        timed_out = False
+        cancelled = False
+        proc = None
 
-            try:
-                proc = subprocess.Popen(
-                    docker_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                t_out = threading.Thread(
-                    target=_drain_stream,
-                    args=(proc.stdout, MAX_OUTPUT_BYTES, stdout_res),
-                    daemon=True,
-                )
-                t_err = threading.Thread(
-                    target=_drain_stream,
-                    args=(proc.stderr, MAX_OUTPUT_BYTES, stderr_res),
-                    daemon=True,
-                )
-                t_out.start()
-                t_err.start()
+        try:
+            proc = subprocess.Popen(
+                docker_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            t_out = threading.Thread(
+                target=_drain_stream,
+                args=(proc.stdout, MAX_OUTPUT_BYTES, stdout_res),
+                daemon=True,
+            )
+            t_err = threading.Thread(
+                target=_drain_stream,
+                args=(proc.stderr, MAX_OUTPUT_BYTES, stderr_res),
+                daemon=True,
+            )
+            t_out.start()
+            t_err.start()
 
-                try:
-                    exit_code = proc.wait(timeout=RUN_TIMEOUT_SECONDS)
-                except subprocess.TimeoutExpired:
+            deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
+            exit_code = None
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    _force_remove_container(container_name)
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    exit_code = -1
+                    break
+
+                rc = proc.poll()
+                if rc is not None:
+                    exit_code = rc
+                    break
+
+                if time.monotonic() >= deadline:
                     timed_out = True
                     # Kill & remove the container first so its stdout/stderr EOF cleanly
                     _force_remove_container(container_name)
                     proc.kill()
                     proc.wait(timeout=5)
                     exit_code = 124
+                    break
 
-                t_out.join(timeout=5)
-                t_err.join(timeout=5)
+                time.sleep(0.05)
 
-                stdout_text = _decode_stream(stdout_res)
-                stderr_text = _decode_stream(stderr_res)
-                if not timed_out and _is_daemon_error(exit_code, stderr_text):
-                    raise SandboxUnavailableError(
-                        "Code execution service is unavailable: Docker daemon error."
-                    )
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
 
-                if timed_out:
-                    timeout_msg = (
-                        f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
-                    )
-                    stderr_text = (
-                        f"{stderr_text}\n{timeout_msg}".strip()
-                        if stderr_text
-                        else timeout_msg
-                    )
-
-                return {
-                    "stdout": stdout_text,
-                    "stderr": stderr_text,
-                    "exit_code": exit_code,
-                }
-            except FileNotFoundError as exc:
+            stdout_text = _decode_stream(stdout_res)
+            stderr_text = _decode_stream(stderr_res)
+            if not timed_out and not cancelled and _is_daemon_error(exit_code, stderr_text):
                 raise SandboxUnavailableError(
-                    "Code execution service is unavailable: Docker is not installed."
-                ) from exc
-            finally:
-                # Guarantee no leftover container remains even after errors/interrupts
-                _force_remove_container(container_name)
+                    "Code execution service is unavailable: Docker daemon error."
+                )
+
+            if cancelled:
+                stderr_text = "Execution cancelled."
+            elif timed_out:
+                timeout_msg = (
+                    f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
+                )
+                stderr_text = (
+                    f"{stderr_text}\n{timeout_msg}".strip()
+                    if stderr_text
+                    else timeout_msg
+                )
+
+            return {
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+                "exit_code": exit_code,
+            }
+        except FileNotFoundError as exc:
+            raise SandboxUnavailableError(
+                "Code execution service is unavailable: Docker is not installed."
+            ) from exc
+        finally:
+            # Guarantee no leftover container remains even after errors/interrupts
+            _force_remove_container(container_name)

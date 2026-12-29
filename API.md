@@ -17,7 +17,7 @@ Common status codes:
 - `403 Forbidden` — authenticated user does not have the required role
 - `404 Not Found` — requested resource does not exist
 - `422 Unprocessable Content` — request body validation error (including oversized fields)
-- `429 Too Many Requests` — login locked after 5 consecutive wrong passwords for the same `reg_no`
+- `429 Too Many Requests` — login locked after 5 consecutive wrong passwords, or execution queue / per-user concurrency limit reached
 - `503 Service Unavailable` — Docker execution backend is unavailable (never falls back to host execution)
 
 Request size limits:
@@ -94,8 +94,25 @@ Request size limits:
   - `400 Bad Request` — duplicate dataset filename in the same run
   - `403 Forbidden` — unauthorized dataset ID
   - `404 Not Found` — dataset ID does not exist or file missing
+  - `409 Conflict` — execution was cancelled while queued or running
   - `422 Unprocessable Content` — unsupported language, >20 dataset IDs, invalid dataset ID, or `code` exceeds `100,000` characters
+  - `429 Too Many Requests` — waiting queue full (`EXEC_MAX_QUEUE_SIZE`, default `20`) or per-user active job limit reached (`EXEC_MAX_ACTIVE_PER_USER`, default `2`)
   - `503 Service Unavailable` — Docker is not installed, not running, or unreachable (never falls back to host execution)
+
+### `GET /queue/status`
+- **Role:** Any authenticated user
+- **Response (`200 OK`):** `{ running_count, queued_count, max_concurrent, max_queue_size, max_active_per_user }`
+
+### `GET /jobs/{job_id}`
+- **Role:** Job owner or `admin`
+- **Response (`200 OK`):** `{ job_id, status, queue_position, created_at, started_at, finished_at, error, result }` (`status`: `queued`, `running`, `completed`, `failed`, `cancelled`).
+- **Errors:** `403 Forbidden` for other users; `404 Not Found` if job does not exist or expired.
+
+### `POST /jobs/{job_id}/cancel`
+- **Role:** Job owner or `admin`
+- **Notes:** Cancels a `queued` job immediately (never executes) or kills/removes the `lab-run-*` container for a `running` job.
+- **Response (`200 OK`):** Updated `JobStatusOut` (`status: "cancelled"`).
+- **Errors:** `403 Forbidden` for other users; `404 Not Found` if missing; `409 Conflict` if already finished.
 
 ---
 

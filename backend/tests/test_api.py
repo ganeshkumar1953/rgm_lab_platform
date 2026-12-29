@@ -2382,3 +2382,176 @@ def test_dataset_execution_mounts_permissions_and_cleanup(client: TestClient, tm
         text=True,
     ).strip()
     assert leftover == "", f"Leftover sandbox containers: {leftover}"
+
+
+# --- Backend Milestone 2I Tests: Execution Queue & Concurrency ---
+
+
+def test_execution_queue_concurrency_capacity_fairness_and_exactly_once():
+    import threading
+    import time
+    from exec_queue import (
+        ExecutionQueue,
+        JobConflictError,
+        QueueFullError,
+        UserConcurrencyLimitError,
+    )
+    from runner import SandboxUnavailableError
+
+    active_lock = threading.Lock()
+    active_now = 0
+    max_observed = 0
+    execution_counts: dict[str, int] = {}
+    start_order: list[str] = []
+    release_gate = threading.Event()
+    two_running = threading.Event()
+
+    def fake_executor(code, dataset_mounts=None, container_name=None, cancel_event=None):
+        nonlocal active_now, max_observed
+        if code == "FAIL_INFRA":
+            raise SandboxUnavailableError("Docker down")
+        with active_lock:
+            active_now += 1
+            max_observed = max(max_observed, active_now)
+            execution_counts[code] = execution_counts.get(code, 0) + 1
+            start_order.append(code)
+            if active_now == 2:
+                two_running.set()
+        try:
+            release_gate.wait(timeout=5)
+            return {"stdout": code, "stderr": "", "exit_code": 0}
+        finally:
+            with active_lock:
+                active_now -= 1
+
+    q = ExecutionQueue(
+        max_concurrent=2,
+        max_queue_size=3,
+        max_active_per_user=2,
+        executor=fake_executor,
+    )
+    try:
+        # Fill 2 concurrent slots (user 1 & user 2)
+        j1 = q.submit(user_id=1, code="u1_a")
+        j2 = q.submit(user_id=2, code="u2_a")
+        assert two_running.wait(timeout=2)
+        assert max_observed == 2
+
+        # Enqueue waiting jobs: user 1 (1st queued), user 3 (1st queued), user 4 (1st queued) -> queue full (3)
+        j3 = q.submit(user_id=1, code="u1_b")
+        assert j3.status == "queued"
+        assert q.get_queue_position(j3.job_id) == 1
+
+        # User 1 already has 2 active (j1 running + j3 queued) -> per-user limit blocks 3rd
+        with pytest.raises(UserConcurrencyLimitError):
+            q.submit(user_id=1, code="u1_c")
+
+        j4 = q.submit(user_id=3, code="u3_a")
+        j5 = q.submit(user_id=4, code="u4_a")
+
+        # Waiting queue now has 3 jobs -> global queue full blocks user 5
+        with pytest.raises(QueueFullError):
+            q.submit(user_id=5, code="u5_a")
+
+        # Cancel j5 while queued -> never executes
+        cancelled = q.cancel_job(j5.job_id)
+        assert cancelled is not None and cancelled.status == "cancelled"
+
+        # Release running jobs and wait for remaining queued jobs
+        release_gate.set()
+        for job in (j1, j2, j3, j4):
+            assert job.done_event.wait(timeout=3)
+            assert job.status == "completed"
+            assert job.result == {"stdout": job.code, "stderr": "", "exit_code": 0}
+
+        # Exactly-once guarantee & cancelled job never executed
+        assert execution_counts == {"u1_a": 1, "u2_a": 1, "u1_b": 1, "u3_a": 1, "u4_a": 0} or execution_counts == {
+            "u1_a": 1,
+            "u2_a": 1,
+            "u1_b": 1,
+            "u3_a": 1,
+        }
+        assert "u4_a" not in execution_counts
+
+        # Cancelling an already-completed job raises JobConflictError
+        with pytest.raises(JobConflictError):
+            q.cancel_job(j1.job_id)
+
+        # Infrastructure failure marks job failed without retrying
+        j_fail = q.submit(user_id=6, code="FAIL_INFRA")
+        assert j_fail.done_event.wait(timeout=3)
+        assert j_fail.status == "failed"
+        assert "Docker down" in (j_fail.error or "")
+
+        # Round-robin fairness: when slot is blocked, u10 queues 2 jobs, u20 queues 1 job;
+        # after u10's 1st queued job runs, u20 runs before u10's 2nd queued job
+        release_gate.clear()
+        two_running.clear()
+        start_order.clear()
+        b1 = q.submit(user_id=98, code="blk1")
+        b2 = q.submit(user_id=99, code="blk2")
+        assert two_running.wait(timeout=2)
+        f1 = q.submit(user_id=10, code="u10_1")
+        f2 = q.submit(user_id=10, code="u10_2")
+        f3 = q.submit(user_id=20, code="u20_1")
+        release_gate.set()
+        for job in (b1, b2, f1, f2, f3):
+            assert job.done_event.wait(timeout=3)
+        assert start_order.index("u20_1") < start_order.index("u10_2")
+    finally:
+        q.shutdown()
+
+
+def test_execution_queue_endpoints_cancellation_and_cleanup(client: TestClient):
+    import threading
+    import time
+
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    # Queue status endpoint
+    qs = client.get("/queue/status", headers=stu1)
+    assert qs.status_code == 200
+    assert qs.json()["max_concurrent"] >= 1
+    assert qs.json()["max_queue_size"] >= 1
+    assert qs.json()["max_active_per_user"] >= 1
+
+    # Unknown job -> 404
+    assert client.get("/jobs/nonexistent", headers=stu1).status_code == 404
+    assert client.post("/jobs/nonexistent/cancel", headers=stu1).status_code == 404
+
+    # Start a real long-running container via execution_queue, inspect status, and cancel it
+    stu1_id = client.get("/me", headers=stu1).json()["id"]
+    job = main.execution_queue.submit(
+        user_id=stu1_id,
+        code="import time\nprint('started', flush=True)\ntime.sleep(10)\n",
+    )
+    # Wait briefly until running
+    deadline = time.monotonic() + 5
+    while job.status == "queued" and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    # Other student cannot inspect or cancel stu1's job
+    assert client.get(f"/jobs/{job.job_id}", headers=stu2).status_code == 403
+    assert client.post(f"/jobs/{job.job_id}/cancel", headers=stu2).status_code == 403
+
+    # Owner inspects and cancels running job
+    st_resp = client.get(f"/jobs/{job.job_id}", headers=stu1)
+    assert st_resp.status_code == 200
+    assert st_resp.json()["status"] in ("queued", "running")
+
+    cancel_resp = client.post(f"/jobs/{job.job_id}/cancel", headers=stu1)
+    assert cancel_resp.status_code == 200
+    assert job.done_event.wait(timeout=5)
+    assert job.status == "cancelled"
+    assert client.get(f"/jobs/{job.job_id}", headers=stu1).json()["status"] == "cancelled"
+
+    # Cancelling again returns 409 Conflict
+    assert client.post(f"/jobs/{job.job_id}/cancel", headers=stu1).status_code == 409
+
+    # No leftover lab-run-* containers remain after cancellation
+    leftover = subprocess.check_output(
+        ["docker", "ps", "-a", "--filter", "name=lab-run-", "--format", "{{.Names}}"],
+        text=True,
+    ).strip()
+    assert leftover == "", f"Leftover sandbox containers: {leftover}"
