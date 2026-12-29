@@ -1530,3 +1530,214 @@ def test_migration_adds_experiment_lab_and_batch_columns(tmp_path):
         row = conn.execute("SELECT id, title, lab_id, batch_id FROM experiments WHERE id = 1").fetchone()
         assert row == (1, "Legacy Exp", None, None)
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+# --- Backend Milestone 2D Tests: Student Roster Import (CSV & XLSX) ---
+
+
+def test_roster_import_unauthorized_and_file_validation(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    sample_csv = b"reg_no,name\n24091A0590,Asha Rani\n"
+
+    # Unauthenticated blocked
+    assert client.post("/admin/roster/preview", files={"file": ("r.csv", sample_csv, "text/csv")}).status_code in (401, 403)
+    assert client.post("/admin/roster/import", files={"file": ("r.csv", sample_csv, "text/csv")}).status_code in (401, 403)
+
+    # Students and faculty blocked
+    for headers in (stu, fac):
+        assert client.post("/admin/roster/preview", headers=headers, files={"file": ("r.csv", sample_csv, "text/csv")}).status_code == 403
+        assert client.post("/admin/roster/import", headers=headers, files={"file": ("r.csv", sample_csv, "text/csv")}).status_code == 403
+
+    # Unsupported extension
+    assert client.post("/admin/roster/preview", headers=adm, files={"file": ("r.txt", sample_csv, "text/plain")}).status_code == 400
+    # Empty file
+    assert client.post("/admin/roster/preview", headers=adm, files={"file": ("r.csv", b"", "text/csv")}).status_code == 400
+    # Missing required columns
+    assert client.post("/admin/roster/preview", headers=adm, files={"file": ("r.csv", b"reg_no,email\n1,a@b.com\n", "text/csv")}).status_code == 400
+    # Corrupt XLSX
+    assert (
+        client.post(
+            "/admin/roster/preview",
+            headers=adm,
+            files={"file": ("bad.xlsx", b"not-a-zip", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        ).status_code
+        == 400
+    )
+    # Missing default batch_id -> 404
+    assert (
+        client.post(
+            "/admin/roster/preview",
+            headers=adm,
+            data={"batch_id": "99999"},
+            files={"file": ("r.csv", sample_csv, "text/csv")},
+        ).status_code
+        == 404
+    )
+    # Inactive default batch_id -> 400
+    b = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "OLD", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2025-26"},
+    ).json()
+    client.patch(f"/admin/batches/{b['id']}", headers=adm, json={"is_active": False})
+    assert (
+        client.post(
+            "/admin/roster/preview",
+            headers=adm,
+            data={"batch_id": str(b["id"])},
+            files={"file": ("r.csv", sample_csv, "text/csv")},
+        ).status_code
+        == 400
+    )
+
+
+def test_roster_csv_preview_import_duplicates_and_idempotency(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    batch_a = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-A", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    batch_inactive = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-OLD", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2025-26"},
+    ).json()
+    client.patch(f"/admin/batches/{batch_inactive['id']}", headers=adm, json={"is_active": False})
+
+    # Pre-enroll 24091A0501 in CSE-A to confirm existing enrollment is preserved/skipped
+    stu1_id = next(u["id"] for u in client.get("/admin/users?role=student", headers=adm).json() if u["reg_no"] == "24091A0501")
+    client.post("/admin/enrollments", headers=adm, json={"student_id": stu1_id, "batch_id": batch_a["id"]})
+
+    csv_content = (
+        "reg_no,name,password,batch_name\n"
+        "24091a0590,Asha Rani,secret90,\n"          # new student -> default batch CSE-A
+        "24091A0590,Duplicate Asha,,\n"             # duplicate in file -> failed
+        "24091A0501,Renamed One,,\n"                # existing student already in CSE-A -> skipped, name preserved
+        "24091A0502,Student Two,,\n"                # existing student NOT in CSE-A -> enrolled_existing
+        "FAC001,Not A Student,,\n"                  # belongs to faculty -> failed
+        "BAD REG!,Bad Format,,\n"                   # invalid reg_no -> failed
+        "24091A0591,,,\n"                           # missing name -> failed
+        "24091A0592,Short Pass,123,\n"              # password < 6 chars -> failed
+        "24091A0593,Missing Batch,,NO_SUCH_BATCH\n" # missing batch -> failed
+        "24091A0594,Inactive Batch,,CSE-OLD\n"      # inactive batch -> failed
+    ).encode("utf-8")
+
+    # 1. Preview makes NO database changes
+    prev = client.post(
+        "/admin/roster/preview",
+        headers=adm,
+        data={"batch_id": str(batch_a["id"])},
+        files={"file": ("roster.csv", csv_content, "text/csv")},
+    )
+    assert prev.status_code == 200, prev.text
+    p = prev.json()
+    assert p["mode"] == "preview"
+    assert p["total_rows"] == 10
+    assert p["successful_count"] == 2
+    assert p["skipped_count"] == 1
+    assert p["failed_count"] == 7
+    assert p["created_users_count"] == 0
+    assert p["enrolled_count"] == 0
+    assert len(client.get("/admin/users?role=student", headers=adm).json()) == 2  # unchanged
+
+    # 2. Import commits valid rows and preserves existing users/enrollments
+    imp = client.post(
+        "/admin/roster/import",
+        headers=adm,
+        data={"batch_id": str(batch_a["id"])},
+        files={"file": ("roster.csv", csv_content, "text/csv")},
+    )
+    assert imp.status_code == 200, imp.text
+    res = imp.json()
+    assert res["mode"] == "import"
+    assert res["successful_count"] == 2
+    assert res["skipped_count"] == 1
+    assert res["failed_count"] == 7
+    assert res["created_users_count"] == 1
+    assert res["enrolled_count"] == 2
+
+    students = {u["reg_no"]: u for u in client.get("/admin/users?role=student", headers=adm).json()}
+    assert "24091A0590" in students
+    assert students["24091A0501"]["name"] == "Student One"  # NOT overwritten
+    # Newly imported student can log in with row password
+    assert client.post("/login", json={"reg_no": "24091A0590", "password": "secret90"}).status_code == 200
+    # Batch CSE-A now has 24091A0501, 24091A0502, and 24091A0590
+    enrolled_regs = {e["student_reg_no"] for e in client.get(f"/admin/enrollments?batch_id={batch_a['id']}", headers=adm).json()}
+    assert enrolled_regs == {"24091A0501", "24091A0502", "24091A0590"}
+
+    # 3. Re-importing same CSV is idempotent (0 created, 0 enrolled, 3 skipped, 7 failed)
+    imp2 = client.post(
+        "/admin/roster/import",
+        headers=adm,
+        data={"batch_id": str(batch_a["id"])},
+        files={"file": ("roster.csv", csv_content, "text/csv")},
+    )
+    assert imp2.status_code == 200
+    res2 = imp2.json()
+    assert res2["successful_count"] == 0
+    assert res2["skipped_count"] == 3
+    assert res2["failed_count"] == 7
+    assert res2["created_users_count"] == 0
+    assert res2["enrolled_count"] == 0
+
+
+def test_roster_xlsx_preview_and_import_with_row_batches(client: TestClient):
+    import io
+    from openpyxl import Workbook
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    batch_a = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-A", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    batch_b = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-B", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["reg_no", "name", "password", "batch_id", "batch_name"])
+    ws.append(["24091A0595", "XLSX Student A", "xlsxpass1", batch_a["id"], ""])
+    ws.append(["24091A0596", "XLSX Student B", "", "", "cse-b"])
+    ws.append(["24091A0597", "Bad Batch ID", "", 99999, ""])
+    buf = io.BytesIO()
+    wb.save(buf)
+    xlsx_bytes = buf.getvalue()
+
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    prev = client.post(
+        "/admin/roster/preview",
+        headers=adm,
+        files={"file": ("roster.xlsx", xlsx_bytes, xlsx_mime)},
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["successful_count"] == 2
+    assert prev.json()["failed_count"] == 1
+    assert prev.json()["created_users_count"] == 0
+
+    imp = client.post(
+        "/admin/roster/import",
+        headers=adm,
+        files={"file": ("roster.xlsx", xlsx_bytes, xlsx_mime)},
+    )
+    assert imp.status_code == 200, imp.text
+    res = imp.json()
+    assert res["successful_count"] == 2
+    assert res["failed_count"] == 1
+    assert res["created_users_count"] == 2
+    assert res["enrolled_count"] == 2
+
+    # Verify batch assignments and login
+    enr_a = [e["student_reg_no"] for e in client.get(f"/admin/enrollments?batch_id={batch_a['id']}", headers=adm).json()]
+    enr_b = [e["student_reg_no"] for e in client.get(f"/admin/enrollments?batch_id={batch_b['id']}", headers=adm).json()]
+    assert enr_a == ["24091A0595"]
+    assert enr_b == ["24091A0596"]
+    assert client.post("/login", json={"reg_no": "24091A0595", "password": "xlsxpass1"}).status_code == 200
+    assert client.post("/login", json={"reg_no": "24091A0596", "password": "student123"}).status_code == 200

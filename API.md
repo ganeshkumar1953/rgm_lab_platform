@@ -372,6 +372,52 @@ All `/admin/*` endpoints require an authenticated user with role `admin`. Non-ad
 
 - `PATCH /admin/experiments/{experiment_id}/scope` (`200 OK`): body `{ lab_id, batch_id }` → `ExperimentDetailOut`. Assigns or updates an experiment's lab and batch (used to migrate legacy unscoped experiments where `lab_id` / `batch_id` are `null`). Requires both lab and batch to exist (`404`) and be active (`400`).
 
+### Student Roster Import (Admin)
+
+Accepts `multipart/form-data` with:
+- `file` (required): `.csv` (UTF-8) or `.xlsx` file, max `5 MB`, max `5,000` data rows.
+  - Required columns (case-insensitive): `reg_no`, `name`.
+  - Optional columns: `password` (6–128 chars; defaults to `STUDENT_DEFAULT_PASSWORD`), `batch_id`, `batch_name`.
+- `batch_id` (optional form field): default active target batch for rows without a row-level `batch_id` / `batch_name`.
+
+Validation & safety rules:
+- `reg_no` is trimmed, uppercased, max `50` chars, matching `^[A-Z0-9][A-Z0-9_-]*$`.
+- Duplicate `reg_no` rows within the same file fail after the first occurrence.
+- Existing student accounts are **never duplicated or overwritten**; if a target batch is provided and they are not yet enrolled, they are enrolled (`action: "enroll_existing"`). If already enrolled (active or inactive), the row is `skipped`.
+- Registration numbers belonging to existing `admin` or `faculty` accounts fail.
+- Missing, inactive, or ambiguous batches fail only the affected row (a missing/inactive form-level default `batch_id` fails immediately with `404`/`400`).
+
+Endpoints:
+- `POST /admin/roster/preview` (`200 OK`): validates and returns a dry-run `RosterImportResponse` (`mode: "preview"`) without modifying the database.
+- `POST /admin/roster/import` (`200 OK`): validates and imports valid students and batch enrollments, returning `RosterImportResponse` (`mode: "import"`).
+
+Response (`RosterImportResponse`):
+```json
+{
+  "filename": "roster.csv",
+  "mode": "import",
+  "total_rows": 3,
+  "successful_count": 2,
+  "skipped_count": 1,
+  "failed_count": 0,
+  "created_users_count": 1,
+  "enrolled_count": 2,
+  "records": [
+    {
+      "row_number": 2,
+      "reg_no": "24091A0590",
+      "name": "Asha Rani",
+      "batch_id": 1,
+      "batch_name": "CSE-A",
+      "status": "successful",
+      "action": "create_and_enroll",
+      "reason": "Created student and enrolled in batch 'CSE-A'."
+    }
+  ]
+}
+```
+- **Errors:** `400 Bad Request` for unsupported file type, empty/corrupt file, missing required columns, oversized file, >5,000 rows, or inactive default `batch_id`; `404 Not Found` if default `batch_id` does not exist; `403 Forbidden` for non-admin users.
+
 ---
 
 ## Scoping Rules & Legacy Experiment Policy

@@ -318,3 +318,30 @@ class StudentEnrollmentOut(BaseModel):
     academic_year: str
     is_active: bool
     enrolled_at: datetime
+
+
+class RosterImportRecordOut(BaseModel):
+    """Validation/import outcome for a single CSV or XLSX row."""
+
+    row_number: int
+    reg_no: str
+    name: str
+    batch_id: Optional[int] = None
+    batch_name: Optional[str] = None
+    status: Literal["successful", "skipped", "failed"]
+    action: Literal["create_student", "create_and_enroll", "enroll_existing", "none"]
+    reason: str
+
+
+class RosterImportResponse(BaseModel):
+    """Summary returned by POST /admin/roster/preview and POST /admin/roster/import."""
+
+    filename: str
+    mode: Literal["preview", "import"]
+    total_rows: int
+    successful_count: int
+    skipped_count: int
+    failed_count: int
+    created_users_count: int
+    enrolled_count: int
+    records: list[RosterImportRecordOut]

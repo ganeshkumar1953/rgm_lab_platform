@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -32,6 +32,7 @@ from models import (
     utc_now,
 )
 from record_pdf import build_record_pdf
+from roster_import import process_roster
 from runner import (
     SandboxUnavailableError,
     cleanup_abandoned_containers,
@@ -54,6 +55,7 @@ from schemas import (
     LabOut,
     LabUpdate,
     LoginRequest,
+    RosterImportResponse,
     RunCodeRequest,
     RunCodeResponse,
     StudentEnrollmentCreate,
@@ -1944,3 +1946,55 @@ def admin_update_experiment_scope(
         created_at=exp.created_at,
         my_submission=None,
     )
+
+
+# --- Admin Student Roster Import (Milestone 2D) ---
+
+
+async def _handle_roster_upload(
+    file: UploadFile,
+    batch_id: Optional[int],
+    db: Session,
+    commit: bool,
+) -> dict:
+    content = await file.read()
+    try:
+        return process_roster(
+            db=db,
+            filename=file.filename or "",
+            content=content,
+            default_batch_id=batch_id,
+            commit=commit,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@app.post("/admin/roster/preview", response_model=RosterImportResponse)
+async def admin_preview_roster(
+    file: UploadFile = File(...),
+    batch_id: Optional[int] = Form(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Validate and preview a CSV/XLSX student roster without modifying the database."""
+    return await _handle_roster_upload(file, batch_id, db, commit=False)
+
+
+@app.post("/admin/roster/import", response_model=RosterImportResponse)
+async def admin_import_roster(
+    file: UploadFile = File(...),
+    batch_id: Optional[int] = Form(default=None),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Import valid students from a CSV/XLSX roster and optionally enroll them in batches."""
+    return await _handle_roster_upload(file, batch_id, db, commit=True)
