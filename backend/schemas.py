@@ -1,6 +1,7 @@
 """Pydantic request and response schemas."""
 
-from typing import Literal
+from datetime import datetime
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,7 +41,7 @@ class UserOut(BaseModel):
 
 
 class RunCodeRequest(BaseModel):
-    """Payload for POST /run (Python only in Milestone 2)."""
+    """Payload for POST /run (Python only)."""
 
     language: Literal["python"]
     code: str
@@ -52,3 +53,84 @@ class RunCodeResponse(BaseModel):
     stdout: str
     stderr: str
     exit_code: int
+
+
+class ExperimentCreate(BaseModel):
+    """Payload for POST /experiments (faculty only)."""
+
+    number: int = Field(..., ge=1)
+    title: str = Field(..., min_length=1, max_length=200)
+    aim: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+    algorithm: str = Field(..., min_length=1)
+
+
+class SubmissionOut(BaseModel):
+    """Submission data returned to student or faculty."""
+
+    id: int
+    experiment_id: int
+    student_id: int
+    code: str
+    output: str
+    stderr: str
+    exit_code: int
+    result: str
+    status: Literal["submitted", "approved", "changes_requested"]
+    faculty_comment: str
+    submitted_at: datetime
+    reviewed_at: Optional[datetime] = None
+
+
+class FacultySubmissionOut(SubmissionOut):
+    """Submission row enriched with experiment and student details for faculty view."""
+
+    experiment_number: int
+    experiment_title: str
+    student_name: str
+    student_reg_no: str
+
+
+class ExperimentSummaryOut(BaseModel):
+    """Experiment summary for list view."""
+
+    id: int
+    number: int
+    title: str
+    aim: str
+    description: str
+    algorithm: str
+    created_at: datetime
+    # Student-specific fields (None for faculty)
+    my_status: Optional[Literal["not_started", "submitted", "approved", "changes_requested"]] = None
+    my_faculty_comment: Optional[str] = None
+    my_submitted_at: Optional[datetime] = None
+    # Faculty-specific field (None for students)
+    submission_count: Optional[int] = None
+
+
+class ExperimentDetailOut(BaseModel):
+    """Full experiment detail with the logged-in student's own submission (if any)."""
+
+    id: int
+    number: int
+    title: str
+    aim: str
+    description: str
+    algorithm: str
+    created_at: datetime
+    my_submission: Optional[SubmissionOut] = None
+
+
+class SubmissionCreate(BaseModel):
+    """Payload for POST /experiments/{experiment_id}/submit (student only)."""
+
+    code: str = Field(..., min_length=1)
+    result: str = Field(..., min_length=1)
+
+
+class SubmissionReviewRequest(BaseModel):
+    """Payload for PATCH /submissions/{submission_id}/review (faculty only)."""
+
+    status: Literal["approved", "changes_requested"]
+    comment: str = ""

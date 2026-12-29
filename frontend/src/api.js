@@ -3,56 +3,89 @@ const API_BASE_URL = "http://localhost:8000";
 
 export const TOKEN_KEY = "lab_platform_token";
 
-/**
- * Call POST /login with registration number and password.
- * Returns the parsed JSON response containing access_token.
- */
-export async function loginUser(regNo, password) {
-  const response = await fetch(`${API_BASE_URL}/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ reg_no: regNo, password }),
+async function apiRequest(path, { method = "GET", token, body } = {}) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.detail || "Login failed");
+    throw new Error(data.detail || `Request failed (${response.status})`);
   }
   return data;
 }
 
-/**
- * Call GET /me with the stored JWT to fetch the logged-in user's profile.
- */
-export async function fetchCurrentUser(token) {
-  const response = await fetch(`${API_BASE_URL}/me`, {
-    headers: { Authorization: `Bearer ${token}` },
+/** Call POST /login with registration number and password. */
+export function loginUser(regNo, password) {
+  return apiRequest("/login", {
+    method: "POST",
+    body: { reg_no: regNo, password },
   });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.detail || "Failed to load user profile");
-  }
-  return data;
 }
 
-/**
- * Call POST /run with the stored JWT to execute code on the backend.
- * Returns { stdout, stderr, exit_code }.
- */
-export async function runCode(token, language, code) {
-  const response = await fetch(`${API_BASE_URL}/run`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ language, code }),
-  });
+/** Call GET /me with the stored JWT to fetch the logged-in user's profile. */
+export function fetchCurrentUser(token) {
+  return apiRequest("/me", { token });
+}
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.detail || "Failed to run code");
-  }
-  return data;
+/** Call POST /run to execute Python code on the backend. */
+export function runCode(token, language, code) {
+  return apiRequest("/run", {
+    method: "POST",
+    token,
+    body: { language, code },
+  });
+}
+
+/** Call GET /experiments (students see their status; faculty see submission counts). */
+export function fetchExperiments(token) {
+  return apiRequest("/experiments", { token });
+}
+
+/** Call GET /experiments/{id} (includes my_submission for students). */
+export function fetchExperiment(token, experimentId) {
+  return apiRequest(`/experiments/${experimentId}`, { token });
+}
+
+/** Call POST /experiments (faculty only). */
+export function createExperiment(token, payload) {
+  return apiRequest("/experiments", {
+    method: "POST",
+    token,
+    body: payload,
+  });
+}
+
+/** Call POST /experiments/{id}/submit (student only; backend runs code itself). */
+export function submitExperiment(token, experimentId, code, result) {
+  return apiRequest(`/experiments/${experimentId}/submit`, {
+    method: "POST",
+    token,
+    body: { code, result },
+  });
+}
+
+/** Call GET /submissions (faculty only). */
+export function fetchSubmissions(token, experimentId = null) {
+  const query = experimentId ? `?experiment_id=${experimentId}` : "";
+  return apiRequest(`/submissions${query}`, { token });
+}
+
+/** Call PATCH /submissions/{id}/review (faculty only). */
+export function reviewSubmission(token, submissionId, status, comment) {
+  return apiRequest(`/submissions/${submissionId}/review`, {
+    method: "PATCH",
+    token,
+    body: { status, comment },
+  });
 }

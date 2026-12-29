@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { TOKEN_KEY, fetchCurrentUser, loginUser } from "./api.js";
-import LabPage from "./LabPage.jsx";
+import FacultyPage from "./FacultyPage.jsx";
+import StudentPage from "./StudentPage.jsx";
 
 export default function App() {
   const [regNo, setRegNo] = useState("");
@@ -68,9 +69,12 @@ export default function App() {
     );
   }
 
-  // Lab view shown after login
+  // Role-specific views after login
   if (user) {
-    return <LabPage user={user} onLogout={handleLogout} />;
+    if (user.role === "faculty") {
+      return <FacultyPage user={user} onLogout={handleLogout} />;
+    }
+    return <StudentPage user={user} onLogout={handleLogout} />;
   }
 
   // Login page shown when not authenticated

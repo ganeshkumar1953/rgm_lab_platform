@@ -1,39 +1,49 @@
-"""FastAPI entry point for Milestone 1: authentication and /me."""
+"""FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
-import subprocess
-import sys
-import tempfile
 from contextlib import asynccontextmanager
-from pathlib import Path
+from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
-from auth import create_access_token, get_current_user, hash_password, verify_password
+from auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_faculty,
+    require_student,
+    verify_password,
+)
 from database import Base, SessionLocal, engine, get_db
-from models import User
+from models import Experiment, Submission, User, utc_now
+from runner import run_python_code
 from schemas import (
+    ExperimentCreate,
+    ExperimentDetailOut,
+    ExperimentSummaryOut,
+    FacultySubmissionOut,
     LoginRequest,
     RunCodeRequest,
     RunCodeResponse,
+    SubmissionCreate,
+    SubmissionOut,
+    SubmissionReviewRequest,
     TokenResponse,
     UserCreate,
     UserOut,
 )
-from seed import seed_users
-
-# Maximum execution time (in seconds) for submitted Python code
-RUN_TIMEOUT_SECONDS = 5
+from seed import seed_experiments, seed_users
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Create database tables and seed default users on startup."""
+    """Create missing tables and seed default users and experiments on startup."""
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         seed_users(db)
+        seed_experiments(db)
     finally:
         db.close()
     yield
@@ -52,6 +62,27 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _to_submission_out(sub: Submission) -> SubmissionOut:
+    """Serialize a Submission row."""
+    return SubmissionOut(
+        id=sub.id,
+        experiment_id=sub.experiment_id,
+        student_id=sub.student_id,
+        code=sub.code,
+        output=sub.output,
+        stderr=sub.stderr,
+        exit_code=sub.exit_code,
+        result=sub.result,
+        status=sub.status,
+        faculty_comment=sub.faculty_comment,
+        submitted_at=sub.submitted_at,
+        reviewed_at=sub.reviewed_at,
+    )
+
+
+# --- Authentication ---
 
 
 @app.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
@@ -97,13 +128,7 @@ def get_me(current_user: User = Depends(get_current_user)):
     return current_user
 
 
-def _to_text(value: str | bytes | None) -> str:
-    """Safely convert subprocess stdout/stderr (str, bytes, or None) to text."""
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
+# --- Code Runner ---
 
 
 @app.post("/run", response_model=RunCodeResponse)
@@ -112,34 +137,275 @@ def run_code(
     current_user: User = Depends(get_current_user),
 ):
     """Run Python code inside a temporary folder with a 5-second timeout."""
-    # TemporaryDirectory automatically deletes the folder and script when done
-    with tempfile.TemporaryDirectory() as temp_dir:
-        script_path = Path(temp_dir) / "main.py"
-        script_path.write_text(payload.code, encoding="utf-8")
+    result = run_python_code(payload.code)
+    return RunCodeResponse(**result)
 
-        try:
-            result = subprocess.run(
-                [sys.executable, "-u", str(script_path)],
-                cwd=temp_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=RUN_TIMEOUT_SECONDS,
+
+# --- Experiments ---
+
+
+@app.get("/experiments", response_model=list[ExperimentSummaryOut])
+def list_experiments(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List experiments. Students see only their own status; faculty see submission counts."""
+    experiments = db.query(Experiment).order_by(Experiment.number.asc()).all()
+    items: list[ExperimentSummaryOut] = []
+
+    if current_user.role == "student":
+        own_subs = (
+            db.query(Submission)
+            .filter(Submission.student_id == current_user.id)
+            .all()
+        )
+        sub_by_exp = {sub.experiment_id: sub for sub in own_subs}
+
+        for exp in experiments:
+            sub = sub_by_exp.get(exp.id)
+            items.append(
+                ExperimentSummaryOut(
+                    id=exp.id,
+                    number=exp.number,
+                    title=exp.title,
+                    aim=exp.aim,
+                    description=exp.description,
+                    algorithm=exp.algorithm,
+                    created_at=exp.created_at,
+                    my_status=sub.status if sub else "not_started",
+                    my_faculty_comment=sub.faculty_comment if sub else "",
+                    my_submitted_at=sub.submitted_at if sub else None,
+                )
             )
-            return RunCodeResponse(
-                stdout=result.stdout,
-                stderr=result.stderr,
-                exit_code=result.returncode,
+    else:
+        for exp in experiments:
+            count = (
+                db.query(Submission)
+                .filter(Submission.experiment_id == exp.id)
+                .count()
             )
-        except subprocess.TimeoutExpired as exc:
-            # Return any output printed before timeout plus a clear error message
-            partial_stdout = _to_text(exc.stdout)
-            partial_stderr = _to_text(exc.stderr)
-            timeout_msg = f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
-            stderr = f"{partial_stderr}\n{timeout_msg}".strip() if partial_stderr else timeout_msg
-            return RunCodeResponse(
-                stdout=partial_stdout,
-                stderr=stderr,
-                exit_code=124,
+            items.append(
+                ExperimentSummaryOut(
+                    id=exp.id,
+                    number=exp.number,
+                    title=exp.title,
+                    aim=exp.aim,
+                    description=exp.description,
+                    algorithm=exp.algorithm,
+                    created_at=exp.created_at,
+                    submission_count=count,
+                )
             )
+
+    return items
+
+
+@app.get("/experiments/{experiment_id}", response_model=ExperimentDetailOut)
+def get_experiment(
+    experiment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return experiment details (and for students, only their own submission)."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+
+    my_submission = None
+    if current_user.role == "student":
+        sub = (
+            db.query(Submission)
+            .filter(
+                Submission.experiment_id == exp.id,
+                Submission.student_id == current_user.id,
+            )
+            .first()
+        )
+        if sub is not None:
+            my_submission = _to_submission_out(sub)
+
+    return ExperimentDetailOut(
+        id=exp.id,
+        number=exp.number,
+        title=exp.title,
+        aim=exp.aim,
+        description=exp.description,
+        algorithm=exp.algorithm,
+        created_at=exp.created_at,
+        my_submission=my_submission,
+    )
+
+
+@app.post(
+    "/experiments",
+    response_model=ExperimentDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_experiment(
+    payload: ExperimentCreate,
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Create a new lab experiment (faculty only)."""
+    existing = (
+        db.query(Experiment)
+        .filter(Experiment.number == payload.number)
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Experiment number {payload.number} already exists",
+        )
+
+    exp = Experiment(
+        number=payload.number,
+        title=payload.title.strip(),
+        aim=payload.aim.strip(),
+        description=payload.description.strip(),
+        algorithm=payload.algorithm.strip(),
+        created_by=faculty.id,
+    )
+    db.add(exp)
+    db.commit()
+    db.refresh(exp)
+
+    return ExperimentDetailOut(
+        id=exp.id,
+        number=exp.number,
+        title=exp.title,
+        aim=exp.aim,
+        description=exp.description,
+        algorithm=exp.algorithm,
+        created_at=exp.created_at,
+        my_submission=None,
+    )
+
+
+# --- Submissions ---
+
+
+@app.post("/experiments/{experiment_id}/submit", response_model=SubmissionOut)
+def submit_experiment(
+    experiment_id: int,
+    payload: SubmissionCreate,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Run the student's code on the backend and save or update their submission."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+
+    # Backend executes the code itself instead of trusting client-provided output
+    run_result = run_python_code(payload.code)
+    now = utc_now()
+
+    sub = (
+        db.query(Submission)
+        .filter(
+            Submission.experiment_id == exp.id,
+            Submission.student_id == student.id,
+        )
+        .first()
+    )
+
+    if sub is None:
+        sub = Submission(
+            experiment_id=exp.id,
+            student_id=student.id,
+            code=payload.code,
+            output=run_result["stdout"],
+            stderr=run_result["stderr"],
+            exit_code=run_result["exit_code"],
+            result=payload.result.strip(),
+            status="submitted",
+            faculty_comment="",
+            submitted_at=now,
+        )
+        db.add(sub)
+    else:
+        # Resubmission updates the student's existing row and resets review state
+        sub.code = payload.code
+        sub.output = run_result["stdout"]
+        sub.stderr = run_result["stderr"]
+        sub.exit_code = run_result["exit_code"]
+        sub.result = payload.result.strip()
+        sub.status = "submitted"
+        sub.faculty_comment = ""
+        sub.submitted_at = now
+        sub.reviewed_by = None
+        sub.reviewed_at = None
+
+    db.commit()
+    db.refresh(sub)
+    return _to_submission_out(sub)
+
+
+@app.get("/submissions", response_model=list[FacultySubmissionOut])
+def list_submissions(
+    experiment_id: Optional[int] = Query(default=None),
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """List student submissions for faculty review."""
+    query = (
+        db.query(Submission, Experiment, User)
+        .join(Experiment, Submission.experiment_id == Experiment.id)
+        .join(User, Submission.student_id == User.id)
+    )
+    if experiment_id is not None:
+        query = query.filter(Submission.experiment_id == experiment_id)
+
+    rows = query.order_by(Submission.submitted_at.desc()).all()
+    return [
+        FacultySubmissionOut(
+            id=sub.id,
+            experiment_id=sub.experiment_id,
+            student_id=sub.student_id,
+            code=sub.code,
+            output=sub.output,
+            stderr=sub.stderr,
+            exit_code=sub.exit_code,
+            result=sub.result,
+            status=sub.status,
+            faculty_comment=sub.faculty_comment,
+            submitted_at=sub.submitted_at,
+            reviewed_at=sub.reviewed_at,
+            experiment_number=exp.number,
+            experiment_title=exp.title,
+            student_name=stu.name,
+            student_reg_no=stu.reg_no,
+        )
+        for sub, exp, stu in rows
+    ]
+
+
+@app.patch("/submissions/{submission_id}/review", response_model=SubmissionOut)
+def review_submission(
+    submission_id: int,
+    payload: SubmissionReviewRequest,
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Approve a submission or request changes with a comment (faculty only)."""
+    sub = db.query(Submission).filter(Submission.id == submission_id).first()
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Submission not found",
+        )
+
+    sub.status = payload.status
+    sub.faculty_comment = payload.comment.strip()
+    sub.reviewed_by = faculty.id
+    sub.reviewed_at = utc_now()
+    db.commit()
+    db.refresh(sub)
+    return _to_submission_out(sub)
