@@ -171,11 +171,13 @@ def test_role_enforcement(client: TestClient):
     assert client.get("/record/pdf").status_code in (401, 403)
     assert client.post("/run", json={"language": "python", "code": "print(1)"}).status_code in (401, 403)
 
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
     stu = _auth_header(client, "24091A0501", "student123")
     fac = _auth_header(client, "FAC001", "faculty123")
-
-    exps = client.get("/experiments", headers=stu).json()
-    exp_id = exps[0]["id"]
 
     # Student blocked from faculty endpoints
     assert (
@@ -189,6 +191,8 @@ def test_role_enforcement(client: TestClient):
                 "description": "d",
                 "algorithm": "alg",
                 "experiment_date": "2026-07-01",
+                "lab_id": info["lab"]["id"],
+                "batch_id": info["batch"]["id"],
             },
         ).status_code
         == 403
@@ -212,6 +216,18 @@ def test_role_enforcement(client: TestClient):
 
 
 # --- Isolation & Full Review Flow ---
+
+
+def _scope_experiment(client: TestClient, exp_id: int, lab_id: int, batch_id: int) -> dict:
+    """Assign an experiment to a (lab_id, batch_id) pair using the admin scope endpoint."""
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    resp = client.patch(
+        f"/admin/experiments/{exp_id}/scope",
+        headers=adm,
+        json={"lab_id": lab_id, "batch_id": batch_id},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
 
 
 def _assign_student_to_faculty(
@@ -278,13 +294,19 @@ def _assign_student_to_faculty(
 
 
 def test_student_isolation_and_full_submission_flow(client: TestClient):
-    _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    _assign_student_to_faculty(client, "24091A0502", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
     fac = _auth_header(client, "FAC001", "faculty123")
     stu1 = _auth_header(client, "24091A0501", "student123")
     stu2 = _auth_header(client, "24091A0502", "student123")
 
     exps = client.get("/experiments", headers=stu1).json()
-    exp_id = exps[0]["id"]
+    assert len(exps) == 1
+    assert exps[0]["id"] == exp_id
     assert exps[0]["my_status"] == "not_started"
 
     # 1. Student 1 submits code (server executes it in Docker)
@@ -440,7 +462,11 @@ def test_migration_backfills_existing_submissions(tmp_path):
 
 
 def test_record_pdf_blocking_and_success(client: TestClient):
-    _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
     fac = _auth_header(client, "FAC001", "faculty123")
     stu = _auth_header(client, "24091A0501", "student123")
 
@@ -619,6 +645,11 @@ def test_docker_unavailable_returns_503_and_saves_no_submission(client: TestClie
 
     monkeypatch.setattr(runner, "check_docker_available", fail_docker)
 
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
     stu = _auth_header(client, "24091A0501", "student123")
     fac = _auth_header(client, "FAC001", "faculty123")
 
@@ -628,8 +659,6 @@ def test_docker_unavailable_returns_503_and_saves_no_submission(client: TestClie
     assert "unavailable" in run_resp.json()["detail"].lower()
 
     # /experiments/{id}/submit returns 503 and creates NO submission or version row
-    exps = client.get("/experiments", headers=stu).json()
-    exp_id = exps[0]["id"]
     sub_resp = client.post(
         f"/experiments/{exp_id}/submit",
         headers=stu,
@@ -699,10 +728,13 @@ def test_sqlite_foreign_keys_and_wal_enabled(client: TestClient):
 
 
 def test_oversized_request_payloads_rejected_with_422(client: TestClient):
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
     stu = _auth_header(client, "24091A0501", "student123")
     fac = _auth_header(client, "FAC001", "faculty123")
-    exps = client.get("/experiments", headers=stu).json()
-    exp_id = exps[0]["id"]
 
     huge_code = "x = 1\n" * 20_000  # 120,000 chars > 100,000 limit
     huge_result = "R" * 20_001
@@ -735,6 +767,8 @@ def test_oversized_request_payloads_rejected_with_422(client: TestClient):
                 "description": "d",
                 "algorithm": "alg",
                 "experiment_date": "2026-07-01",
+                "lab_id": info["lab"]["id"],
+                "batch_id": info["batch"]["id"],
             },
         ).status_code
         == 422
@@ -1224,25 +1258,37 @@ def test_faculty_cross_batch_isolation_and_record_pdf_access(client: TestClient)
     stu1 = _auth_header(client, "24091A0501", "student123")
     stu2 = _auth_header(client, "24091A0502", "student123")
 
-    exps = client.get("/experiments", headers=stu1).json()
-    exp_id = exps[0]["id"]
-    client.patch(f"/experiments/{exp_id}", headers=fac1, json={"experiment_date": "2026-07-02"})
+    # Scope Exp 1 to CSE-A and Exp 2 to CSE-B
+    seeded = client.get("/experiments", headers=adm).json()
+    exp1_id, exp2_id = seeded[0]["id"], seeded[1]["id"]
+    _scope_experiment(client, exp1_id, info1["lab"]["id"], info1["batch"]["id"])
+    _scope_experiment(client, exp2_id, info2["lab"]["id"], info2["batch"]["id"])
+    client.patch(f"/experiments/{exp1_id}", headers=fac1, json={"experiment_date": "2026-07-02"})
+    client.patch(f"/experiments/{exp2_id}", headers=fac2, json={"experiment_date": "2026-07-02"})
 
-    # Both students submit Exp 1
+    # Each student sees only their own batch's experiment
+    assert [e["id"] for e in client.get("/experiments", headers=stu1).json()] == [exp1_id]
+    assert [e["id"] for e in client.get("/experiments", headers=stu2).json()] == [exp2_id]
+
+    # Each student submits their own batch's experiment
     sub1 = client.post(
-        f"/experiments/{exp_id}/submit",
+        f"/experiments/{exp1_id}/submit",
         headers=stu1,
         json={"code": "print('S1')", "result": "Student 1 done."},
     ).json()
     sub2 = client.post(
-        f"/experiments/{exp_id}/submit",
+        f"/experiments/{exp2_id}/submit",
         headers=stu2,
         json={"code": "print('S2')", "result": "Student 2 done."},
     ).json()
 
-    # Each faculty sees submission_count == 1 (only their own batch)
-    assert client.get("/experiments", headers=fac1).json()[0]["submission_count"] == 1
-    assert client.get("/experiments", headers=fac2).json()[0]["submission_count"] == 1
+    # Each faculty sees only their own batch's experiment with submission_count == 1
+    f1_exps = client.get("/experiments", headers=fac1).json()
+    f2_exps = client.get("/experiments", headers=fac2).json()
+    assert [e["id"] for e in f1_exps] == [exp1_id]
+    assert [e["id"] for e in f2_exps] == [exp2_id]
+    assert f1_exps[0]["submission_count"] == 1
+    assert f2_exps[0]["submission_count"] == 1
 
     # Each faculty lists only their own batch's submission
     f1_subs = client.get("/submissions", headers=fac1).json()
@@ -1268,13 +1314,15 @@ def test_faculty_cross_batch_isolation_and_record_pdf_access(client: TestClient)
         == 403
     )
 
-    # Cross-batch version history blocked (403 on submission, scoped list on experiment)
+    # Cross-batch version history blocked (403)
     assert client.get(f"/submissions/{sub2['id']}/versions", headers=fac1).status_code == 403
-    f1_exp_vers = client.get(f"/experiments/{exp_id}/versions", headers=fac1).json()
+    assert client.get(f"/experiments/{exp2_id}/versions", headers=fac1).status_code == 403
+    f1_exp_vers = client.get(f"/experiments/{exp1_id}/versions", headers=fac1).json()
     assert {v["student_reg_no"] for v in f1_exp_vers} == {"24091A0501"}
 
-    # Students cannot view each other's submissions or versions
-    assert client.get(f"/experiments/{exp_id}", headers=stu1).json()["my_submission"]["id"] == sub1["id"]
+    # Students cannot view each other's experiments, submissions, or versions
+    assert client.get(f"/experiments/{exp1_id}", headers=stu1).json()["my_submission"]["id"] == sub1["id"]
+    assert client.get(f"/experiments/{exp2_id}", headers=stu1).status_code == 403
     assert client.get(f"/submissions/{sub2['id']}/versions", headers=stu1).status_code == 403
 
     # Assigned faculty approves Student 1
@@ -1306,3 +1354,179 @@ def test_faculty_cross_batch_isolation_and_record_pdf_access(client: TestClient)
     )
     assert client.get("/submissions", headers=fac1).json() == []
     assert client.get(f"/students/{stu1_id}/record/pdf", headers=fac1).status_code == 403
+
+
+# --- Backend Milestone 2C Tests: Experiment Lab and Batch Scoping ---
+
+
+def test_experiment_lab_batch_scoping_and_isolation(client: TestClient):
+    session = client.test_session_local()
+    try:
+        session.add(
+            User(
+                name="Faculty Two",
+                reg_no="FAC002",
+                password_hash=hash_password("faculty123"),
+                role="faculty",
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+    info1 = _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    info2 = _assign_student_to_faculty(client, "24091A0502", "FAC002", lab_code="CS302", batch_name="CSE-B")
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac1 = _auth_header(client, "FAC001", "faculty123")
+    fac2 = _auth_header(client, "FAC002", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    # 1. Seeded legacy experiments (lab_id=None, batch_id=None) are visible only to admin
+    adm_exps = client.get("/experiments", headers=adm).json()
+    assert len(adm_exps) == 2
+    assert all(e["lab_id"] is None and e["batch_id"] is None for e in adm_exps)
+    legacy_id = adm_exps[0]["id"]
+
+    assert client.get("/experiments", headers=fac1).json() == []
+    assert client.get("/experiments", headers=stu1).json() == []
+    assert client.get(f"/experiments/{legacy_id}", headers=fac1).status_code == 403
+    assert client.get(f"/experiments/{legacy_id}", headers=stu1).status_code == 403
+    assert client.patch(f"/experiments/{legacy_id}", headers=fac1, json={"experiment_date": "2026-07-02"}).status_code == 403
+    assert client.post(f"/experiments/{legacy_id}/submit", headers=stu1, json={"code": "print(1)", "result": "ok"}).status_code == 403
+    assert client.get(f"/experiments/{legacy_id}/versions", headers=fac1).status_code == 403
+    assert client.get(f"/experiments/{legacy_id}/versions", headers=stu1).status_code == 403
+
+    # Non-admin cannot re-scope experiments
+    assert (
+        client.patch(
+            f"/admin/experiments/{legacy_id}/scope",
+            headers=fac1,
+            json={"lab_id": info1["lab"]["id"], "batch_id": info1["batch"]["id"]},
+        ).status_code
+        == 403
+    )
+
+    # Admin scopes legacy experiment to (CS301, CSE-A)
+    scoped = _scope_experiment(client, legacy_id, info1["lab"]["id"], info1["batch"]["id"])
+    assert scoped["lab_id"] == info1["lab"]["id"]
+    assert scoped["batch_id"] == info1["batch"]["id"]
+    assert [e["id"] for e in client.get("/experiments", headers=fac1).json()] == [legacy_id]
+    assert [e["id"] for e in client.get("/experiments", headers=stu1).json()] == [legacy_id]
+    assert client.get("/experiments", headers=fac2).json() == []
+    assert client.get("/experiments", headers=stu2).json() == []
+
+    # 2. Faculty can create only within assigned (lab_id, batch_id)
+    denied_create = client.post(
+        "/experiments",
+        headers=fac1,
+        json={
+            "number": 10,
+            "title": "Wrong Lab/Batch",
+            "aim": "a",
+            "description": "d",
+            "algorithm": "alg",
+            "experiment_date": "2026-07-10",
+            "lab_id": info2["lab"]["id"],
+            "batch_id": info2["batch"]["id"],
+        },
+    )
+    assert denied_create.status_code == 403
+
+    missing_lab = client.post(
+        "/experiments",
+        headers=fac1,
+        json={
+            "number": 11,
+            "title": "Missing Lab",
+            "aim": "a",
+            "description": "d",
+            "algorithm": "alg",
+            "experiment_date": "2026-07-10",
+            "lab_id": 99999,
+            "batch_id": info1["batch"]["id"],
+        },
+    )
+    assert missing_lab.status_code == 404
+
+    ok_create = client.post(
+        "/experiments",
+        headers=fac1,
+        json={
+            "number": 12,
+            "title": "Scoped Experiment",
+            "aim": "a",
+            "description": "d",
+            "algorithm": "alg",
+            "experiment_date": "2026-07-10",
+            "lab_id": info1["lab"]["id"],
+            "batch_id": info1["batch"]["id"],
+        },
+    )
+    assert ok_create.status_code == 201, ok_create.text
+    created_id = ok_create.json()["id"]
+    assert ok_create.json()["lab_id"] == info1["lab"]["id"]
+    assert ok_create.json()["batch_id"] == info1["batch"]["id"]
+
+    # 3. Cross-batch access denied on detail, patch, submit, versions
+    assert client.get(f"/experiments/{created_id}", headers=fac2).status_code == 403
+    assert client.get(f"/experiments/{created_id}", headers=stu2).status_code == 403
+    assert client.patch(f"/experiments/{created_id}", headers=fac2, json={"experiment_date": "2026-07-11"}).status_code == 403
+    assert client.post(f"/experiments/{created_id}/submit", headers=stu2, json={"code": "print(1)", "result": "ok"}).status_code == 403
+    assert client.get(f"/experiments/{created_id}/versions", headers=fac2).status_code == 403
+    assert client.get(f"/experiments/{created_id}/versions", headers=stu2).status_code == 403
+
+    # 4. Lab/batch referenced by experiments cannot be deleted (409 Conflict)
+    assert client.delete(f"/admin/labs/{info1['lab']['id']}", headers=adm).status_code == 409
+    assert client.delete(f"/admin/batches/{info1['batch']['id']}", headers=adm).status_code == 409
+
+    # 5. Deactivating lab immediately hides its experiments from students and faculty
+    client.patch(f"/admin/labs/{info1['lab']['id']}", headers=adm, json={"is_active": False})
+    assert client.get("/experiments", headers=stu1).json() == []
+    assert client.get("/experiments", headers=fac1).json() == []
+    assert client.get(f"/experiments/{created_id}", headers=stu1).status_code == 403
+
+
+def test_migration_adds_experiment_lab_and_batch_columns(tmp_path):
+    """Legacy `experiments` table without lab_id/batch_id migrates cleanly leaving rows NULL."""
+    import sqlite3
+
+    db_file = tmp_path / "legacy_exp_scope.db"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            "CREATE TABLE users ("
+            "id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, reg_no VARCHAR NOT NULL UNIQUE, "
+            "password_hash VARCHAR NOT NULL, role VARCHAR NOT NULL, "
+            "CONSTRAINT ck_users_role CHECK (role IN ('admin', 'student', 'faculty')))"
+        )
+        conn.execute(
+            "CREATE TABLE experiments ("
+            "id INTEGER PRIMARY KEY, number INTEGER NOT NULL UNIQUE, title VARCHAR NOT NULL, "
+            "aim TEXT NOT NULL, description TEXT NOT NULL, algorithm TEXT NOT NULL, "
+            "experiment_date VARCHAR, created_by INTEGER NOT NULL REFERENCES users(id), "
+            "created_at DATETIME NOT NULL)"
+        )
+        conn.execute("INSERT INTO users VALUES (1, 'Dr. A', 'FAC001', 'h', 'faculty')")
+        conn.execute(
+            "INSERT INTO experiments VALUES (1, 1, 'Legacy Exp', 'aim', 'desc', 'alg', '2026-07-02', 1, '2026-07-01 00:00:00')"
+        )
+        conn.commit()
+
+    legacy_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=legacy_engine)
+    orig_engine = main.engine
+    main.engine = legacy_engine
+    try:
+        main._migrate_db()
+        main._migrate_db()  # Idempotent
+    finally:
+        main.engine = orig_engine
+        legacy_engine.dispose()
+
+    with sqlite3.connect(str(db_file)) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(experiments)").fetchall()]
+        assert "lab_id" in cols and "batch_id" in cols
+        row = conn.execute("SELECT id, title, lab_id, batch_id FROM experiments WHERE id = 1").fetchone()
+        assert row == (1, "Legacy Exp", None, None)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

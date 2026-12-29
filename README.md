@@ -4,8 +4,8 @@ A web platform for college CSE students to sign in, write Python programs in a d
 
 Currently includes:
 - **Authentication & RBAC:** JWT login (`POST /login`, `GET /me`) with bcrypt password hashing, `admin`, `faculty`, and `student` roles, and a 5-minute lockout after 5 consecutive wrong passwords per `reg_no`. (Public self-registration is disabled.)
-- **Admin & Classroom Management:** Admin-only APIs (`/admin/users`, `/admin/labs`, `/admin/batches`, `/admin/assignments`, `/admin/enrollments`) to manage labs, batches/sections, faculty assignments, and student-batch enrollments.
-- **Experiments & Submissions:** Faculty create experiments with `experiment_date`, review student submissions (`approved` / `changes_requested` with comments), and view version history — strictly scoped to students actively enrolled in their assigned batches. Students see only their own work, keep immutable version history across resubmissions, and submit server-executed code.
+- **Admin & Classroom Management:** Admin-only APIs (`/admin/users`, `/admin/labs`, `/admin/batches`, `/admin/assignments`, `/admin/enrollments`, `/admin/experiments/{id}/scope`) to manage labs, batches/sections, faculty assignments, student-batch enrollments, and experiment scoping.
+- **Experiments & Submissions:** Every new experiment requires a `lab_id` and `batch_id`. Faculty create, edit, review submissions (`approved` / `changes_requested` with comments), and view version history strictly within their assigned `(lab_id, batch_id)` pairs and enrolled students. Students see and submit only experiments belonging to their active batch enrollments (and active labs), with immutable version history. Legacy unscoped experiments (`lab_id` / `batch_id` is `NULL`) are preserved in the DB and hidden from students/faculty until an admin assigns them via `PATCH /admin/experiments/{id}/scope`.
 - **Docker ML Sandbox:** `POST /run` and `POST /experiments/{id}/submit` execute Python inside the local `rgm-lab-python:3.13` image (`numpy`, `pandas`, `matplotlib` headless via `Agg`, `seaborn`, `scikit-learn`, `scipy` — exact versions pinned in `backend/sandbox/requirements.txt`).
 - **Lab Record PDF:** Individual A4 PDF export (`GET /record/pdf` for students, `GET /students/{student_id}/record/pdf` for self or assigned faculty) with Title, Certificate, Index (auto page ranges), and bordered Experiment pages using `experiment_date`. Blocked until at least one approved experiment exists and every approved experiment has a date.
 
@@ -56,6 +56,14 @@ Optional — import students from `backend\students.csv` (`reg_no,name[,password
 ```powershell
 cd d:\College_Lab_Platform\backend
 .\.venv\Scripts\python.exe import_students.py
+```
+
+## Run Database Migrations (PowerShell)
+
+Migrations run automatically on server startup, or can be invoked explicitly after backing up the database:
+```powershell
+cd d:\College_Lab_Platform\backend
+.\.venv\Scripts\python.exe -c "from database import Base, engine; import models, main; Base.metadata.create_all(bind=engine); main._migrate_db()"
 ```
 
 ## Run Tests (PowerShell)

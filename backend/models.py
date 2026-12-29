@@ -120,6 +120,11 @@ class Experiment(Base):
     description = Column(Text, nullable=False)
     algorithm = Column(Text, nullable=False)
     experiment_date = Column(Date, nullable=True)
+    # Nullable for backward compatibility with legacy global experiments;
+    # unscoped rows (NULL lab_id/batch_id) are hidden from students and faculty
+    # until an admin assigns them to a lab and batch.
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=True, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=True, index=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime, nullable=False, default=utc_now)
 

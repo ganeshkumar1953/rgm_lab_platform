@@ -63,12 +63,21 @@ class ExperimentCreate(BaseModel):
     description: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
     algorithm: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
     experiment_date: date
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
 
 
 class ExperimentDateUpdate(BaseModel):
     """Payload for PATCH /experiments/{experiment_id} (faculty only)."""
 
     experiment_date: date
+
+
+class ExperimentScopeUpdate(BaseModel):
+    """Payload for PATCH /admin/experiments/{experiment_id}/scope (admin only)."""
+
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
 
 
 class SubmissionOut(BaseModel):
@@ -130,6 +139,8 @@ class ExperimentSummaryOut(BaseModel):
     description: str
     algorithm: str
     experiment_date: Optional[date] = None
+    lab_id: Optional[int] = None
+    batch_id: Optional[int] = None
     created_at: datetime
     # Student-specific fields (None for faculty)
     my_status: Optional[Literal["not_started", "submitted", "approved", "changes_requested"]] = None
@@ -149,6 +160,8 @@ class ExperimentDetailOut(BaseModel):
     description: str
     algorithm: str
     experiment_date: Optional[date] = None
+    lab_id: Optional[int] = None
+    batch_id: Optional[int] = None
     created_at: datetime
     my_submission: Optional[SubmissionOut] = None
 

@@ -97,8 +97,11 @@ Request size limits:
 ## Experiments
 
 ### `GET /experiments`
-- **Role:** Any authenticated user (`student` or `faculty`)
-- **Notes:** Students receive only their own submission status/comment/date (`submission_count` is `null`). Faculty receive `submission_count` (student-specific fields are `null`).
+- **Role:** Any authenticated user (`admin`, `faculty`, or `student`)
+- **Notes:**
+  - **Students:** see only experiments scoped to an active `batch_id` in their active enrollments and an active `lab_id`. Receive their own submission status/comment/date (`submission_count` is `null`).
+  - **Faculty:** see only experiments scoped to an active `(lab_id, batch_id)` pair in their active faculty assignments (with active lab and batch). Receive `submission_count` scoped to assigned students in that batch (student-specific fields are `null`).
+  - **Admin:** sees all experiments, including legacy unscoped experiments (`lab_id: null` or `batch_id: null`).
 - **Request:** None
 - **Response (`200 OK`):** Array of experiment summaries:
   ```json
@@ -111,6 +114,8 @@ Request size limits:
       "description": "...",
       "algorithm": "...",
       "experiment_date": "2026-07-02",
+      "lab_id": 1,
+      "batch_id": 1,
       "created_at": "2026-12-29T08:30:00",
       "my_status": "approved",
       "my_faculty_comment": "Good work",
@@ -122,8 +127,8 @@ Request size limits:
   - `my_status` is one of: `"not_started"`, `"submitted"`, `"approved"`, `"changes_requested"`.
 
 ### `GET /experiments/{experiment_id}`
-- **Role:** Any authenticated user (`student` or `faculty`)
-- **Notes:** Students receive only their own `my_submission` (or `null`). Faculty always receive `my_submission: null`.
+- **Role:** Any authenticated user (`admin`, `faculty`, or `student`)
+- **Notes:** Students receive only their own `my_submission` (or `null`). Faculty and admin receive `my_submission: null`. Unscoped legacy experiments (`lab_id` or `batch_id` is `null`) and out-of-scope experiments return `403 Forbidden` for students and faculty.
 - **Request:** None
 - **Response (`200 OK`):**
   ```json
@@ -135,6 +140,8 @@ Request size limits:
     "description": "...",
     "algorithm": "...",
     "experiment_date": "2026-07-02",
+    "lab_id": 1,
+    "batch_id": 1,
     "created_at": "2026-12-29T08:30:00",
     "my_submission": {
       "id": 1,
@@ -152,10 +159,11 @@ Request size limits:
     }
   }
   ```
-- **Errors:** `404 Not Found` if experiment does not exist.
+- **Errors:** `403 Forbidden` if unscoped/out of scope; `404 Not Found` if experiment does not exist.
 
 ### `POST /experiments`
 - **Role:** `faculty` only
+- **Notes:** Requires `lab_id` and `batch_id`. Both must exist and be active, and the faculty member must hold an active assignment for that `(lab_id, batch_id)` pair.
 - **Request:**
   ```json
   {
@@ -164,14 +172,17 @@ Request size limits:
     "aim": "...",
     "description": "...",
     "algorithm": "...",
-    "experiment_date": "2026-07-16"
+    "experiment_date": "2026-07-16",
+    "lab_id": 1,
+    "batch_id": 1
   }
   ```
 - **Response (`201 Created`):** `ExperimentDetailOut` object (`my_submission: null`).
-- **Errors:** `400 Bad Request` if `number` already exists; `403 Forbidden` for students.
+- **Errors:** `400 Bad Request` if `number` already exists or lab/batch is inactive; `403 Forbidden` for students or unassigned `(lab_id, batch_id)`; `404 Not Found` if lab or batch does not exist.
 
 ### `PATCH /experiments/{experiment_id}`
 - **Role:** `faculty` only
+- **Notes:** Faculty must be actively assigned to the experiment's `(lab_id, batch_id)` pair. Unscoped legacy experiments return `403 Forbidden`.
 - **Request:**
   ```json
   {
@@ -179,7 +190,7 @@ Request size limits:
   }
   ```
 - **Response (`200 OK`):** Updated `ExperimentDetailOut` object (`my_submission: null`).
-- **Errors:** `404 Not Found` if experiment does not exist; `403 Forbidden` for students.
+- **Errors:** `403 Forbidden` for students or unscoped/out-of-scope experiments; `404 Not Found` if experiment does not exist.
 
 ---
 
@@ -357,14 +368,18 @@ All `/admin/*` endpoints require an authenticated user with role `admin`. Non-ad
 - `PATCH /admin/enrollments/{enrollment_id}` (`200 OK`): partial body `{ batch_id?, is_active? }` → `StudentEnrollmentOut`.
 - `DELETE /admin/enrollments/{enrollment_id}` (`204 No Content`).
 
+### Experiment Scoping (Admin)
+
+- `PATCH /admin/experiments/{experiment_id}/scope` (`200 OK`): body `{ lab_id, batch_id }` → `ExperimentDetailOut`. Assigns or updates an experiment's lab and batch (used to migrate legacy unscoped experiments where `lab_id` / `batch_id` are `null`). Requires both lab and batch to exist (`404`) and be active (`400`).
+
 ---
 
-## Faculty Scoping Rules
+## Scoping Rules & Legacy Experiment Policy
 
-Faculty access to student data is restricted to students who are **actively enrolled** in an **active batch** linked to an **active faculty assignment** (with an **active lab**) for that faculty member:
-- `GET /experiments` — `submission_count` counts only assigned students.
-- `GET /submissions` — returns only submissions from assigned students.
-- `PATCH /submissions/{submission_id}/review` — returns `403` for unassigned students.
-- `GET /experiments/{experiment_id}/versions` — returns only versions from assigned students.
-- `GET /submissions/{submission_id}/versions` — returns `403` for unassigned students.
-- `GET /students/{student_id}/record/pdf` — returns `403` for unassigned students.
+1. **Legacy unscoped experiments (`lab_id IS NULL OR batch_id IS NULL`):** Preserved in the database during migration without inventing fake assignments, but **hidden** from students and faculty (`403 Forbidden` on direct access) until an admin explicitly assigns them via `PATCH /admin/experiments/{experiment_id}/scope`. Admins can still view them via `GET /experiments`.
+2. **Students:** Can view, submit, and inspect version history only for experiments whose `batch_id` is in their active enrollments and whose `lab_id` is active.
+3. **Faculty:** Access is restricted to **both**:
+   - experiments in an active `(lab_id, batch_id)` pair from their active faculty assignments (with active lab and batch), AND
+   - students actively enrolled in an active batch assigned to that faculty member.
+   Applies to `GET /experiments`, `GET /experiments/{experiment_id}`, `POST /experiments`, `PATCH /experiments/{experiment_id}`, `GET /submissions`, `PATCH /submissions/{submission_id}/review`, `GET /experiments/{experiment_id}/versions`, `GET /submissions/{submission_id}/versions`, and `GET /students/{student_id}/record/pdf`.
+4. **Deletions:** `DELETE /admin/labs/{lab_id}` and `DELETE /admin/batches/{batch_id}` return `409 Conflict` if referenced by any experiment (in addition to assignments/enrollments).

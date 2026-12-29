@@ -44,6 +44,7 @@ from schemas import (
     ExperimentCreate,
     ExperimentDateUpdate,
     ExperimentDetailOut,
+    ExperimentScopeUpdate,
     ExperimentSummaryOut,
     FacultyAssignmentCreate,
     FacultyAssignmentOut,
@@ -131,6 +132,20 @@ def _migrate_db() -> None:
             conn.execute(
                 text("ALTER TABLE experiments ADD COLUMN experiment_date DATE")
             )
+        if "lab_id" not in cols:
+            conn.execute(
+                text("ALTER TABLE experiments ADD COLUMN lab_id INTEGER REFERENCES labs(id)")
+            )
+        if "batch_id" not in cols:
+            conn.execute(
+                text("ALTER TABLE experiments ADD COLUMN batch_id INTEGER REFERENCES batches(id)")
+            )
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_experiments_lab_id ON experiments (lab_id)")
+        )
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_experiments_batch_id ON experiments (batch_id)")
+        )
 
         # Rename legacy demo student IDs to college-style register numbers in place
         for old_reg, new_reg in (("STU001", "24091A0579"), ("STU002", "24091A0580")):
@@ -266,6 +281,85 @@ def _get_faculty_student_ids(db: Session, faculty_id: int) -> set[int]:
     return {row[0] for row in rows}
 
 
+def _get_faculty_lab_batch_pairs(db: Session, faculty_id: int) -> set[tuple[int, int]]:
+    """Return active (lab_id, batch_id) pairs assigned to this faculty."""
+    rows = (
+        db.query(FacultyAssignment.lab_id, FacultyAssignment.batch_id)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .join(Batch, FacultyAssignment.batch_id == Batch.id)
+        .filter(
+            FacultyAssignment.faculty_id == faculty_id,
+            FacultyAssignment.is_active.is_(True),
+            Lab.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .distinct()
+        .all()
+    )
+    return {(row[0], row[1]) for row in rows}
+
+
+def _get_student_batch_ids(db: Session, student_id: int) -> set[int]:
+    """Return active batch IDs in which the student is enrolled."""
+    rows = (
+        db.query(StudentEnrollment.batch_id)
+        .join(Batch, StudentEnrollment.batch_id == Batch.id)
+        .filter(
+            StudentEnrollment.student_id == student_id,
+            StudentEnrollment.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .distinct()
+        .all()
+    )
+    return {row[0] for row in rows}
+
+
+def _get_active_lab_ids(db: Session) -> set[int]:
+    """Return IDs of active labs."""
+    rows = db.query(Lab.id).filter(Lab.is_active.is_(True)).all()
+    return {row[0] for row in rows}
+
+
+def _can_faculty_access_experiment(db: Session, faculty_id: int, exp: Experiment) -> bool:
+    """Return True iff the experiment is scoped to an active (lab, batch) assigned to faculty."""
+    if exp.lab_id is None or exp.batch_id is None:
+        return False
+    return (exp.lab_id, exp.batch_id) in _get_faculty_lab_batch_pairs(db, faculty_id)
+
+
+def _can_student_access_experiment(db: Session, student_id: int, exp: Experiment) -> bool:
+    """Return True iff the experiment is scoped to an active batch/lab for this student."""
+    if exp.lab_id is None or exp.batch_id is None:
+        return False
+    if exp.batch_id not in _get_student_batch_ids(db, student_id):
+        return False
+    lab = db.query(Lab).filter(Lab.id == exp.lab_id).first()
+    return lab is not None and lab.is_active
+
+
+def _validate_experiment_scope(db: Session, lab_id: int, batch_id: int) -> tuple[Lab, Batch]:
+    """Validate that lab and batch exist and are active for experiment scoping."""
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
+    if not lab.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot scope experiment to an inactive lab",
+        )
+
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
+    if not batch.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot scope experiment to an inactive batch",
+        )
+    return lab, batch
+
+
 # --- Authentication ---
 
 # Track failed login attempts per reg_no in memory (5 failures -> 5 min lock)
@@ -373,11 +467,25 @@ def list_experiments(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """List experiments. Students see only their own status; faculty see submission counts."""
+    """List experiments scoped by role.
+
+    Legacy unscoped experiments (NULL lab_id/batch_id) are intentionally hidden
+    from students and faculty until an admin assigns them to a lab and batch.
+    """
     experiments = db.query(Experiment).order_by(Experiment.number.asc()).all()
     items: list[ExperimentSummaryOut] = []
 
     if current_user.role == "student":
+        batch_ids = _get_student_batch_ids(db, current_user.id)
+        active_lab_ids = _get_active_lab_ids(db)
+        visible_exps = [
+            exp
+            for exp in experiments
+            if exp.lab_id is not None
+            and exp.batch_id is not None
+            and exp.batch_id in batch_ids
+            and exp.lab_id in active_lab_ids
+        ]
         own_subs = (
             db.query(Submission)
             .filter(Submission.student_id == current_user.id)
@@ -385,7 +493,7 @@ def list_experiments(
         )
         sub_by_exp = {sub.experiment_id: sub for sub in own_subs}
 
-        for exp in experiments:
+        for exp in visible_exps:
             sub = sub_by_exp.get(exp.id)
             items.append(
                 ExperimentSummaryOut(
@@ -396,23 +504,39 @@ def list_experiments(
                     description=exp.description,
                     algorithm=exp.algorithm,
                     experiment_date=exp.experiment_date,
+                    lab_id=exp.lab_id,
+                    batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     my_status=sub.status if sub else "not_started",
                     my_faculty_comment=sub.faculty_comment if sub else "",
                     my_submitted_at=sub.submitted_at if sub else None,
                 )
             )
-    else:
+    elif current_user.role == "faculty":
+        allowed_pairs = _get_faculty_lab_batch_pairs(db, current_user.id)
         allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
-        for exp in experiments:
+        visible_exps = [
+            exp
+            for exp in experiments
+            if exp.lab_id is not None
+            and exp.batch_id is not None
+            and (exp.lab_id, exp.batch_id) in allowed_pairs
+        ]
+        for exp in visible_exps:
             if not allowed_student_ids:
                 count = 0
             else:
                 count = (
                     db.query(Submission)
+                    .join(
+                        StudentEnrollment,
+                        StudentEnrollment.student_id == Submission.student_id,
+                    )
                     .filter(
                         Submission.experiment_id == exp.id,
                         Submission.student_id.in_(allowed_student_ids),
+                        StudentEnrollment.batch_id == exp.batch_id,
+                        StudentEnrollment.is_active.is_(True),
                     )
                     .count()
                 )
@@ -425,6 +549,31 @@ def list_experiments(
                     description=exp.description,
                     algorithm=exp.algorithm,
                     experiment_date=exp.experiment_date,
+                    lab_id=exp.lab_id,
+                    batch_id=exp.batch_id,
+                    created_at=exp.created_at,
+                    submission_count=count,
+                )
+            )
+    else:
+        # Admins can see all experiments, including unscoped legacy ones
+        for exp in experiments:
+            count = (
+                db.query(Submission)
+                .filter(Submission.experiment_id == exp.id)
+                .count()
+            )
+            items.append(
+                ExperimentSummaryOut(
+                    id=exp.id,
+                    number=exp.number,
+                    title=exp.title,
+                    aim=exp.aim,
+                    description=exp.description,
+                    algorithm=exp.algorithm,
+                    experiment_date=exp.experiment_date,
+                    lab_id=exp.lab_id,
+                    batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     submission_count=count,
                 )
@@ -439,7 +588,7 @@ def get_experiment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Return experiment details (and for students, only their own submission)."""
+    """Return experiment details (scoped by batch/lab for students and faculty)."""
     exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
     if exp is None:
         raise HTTPException(
@@ -449,6 +598,11 @@ def get_experiment(
 
     my_submission = None
     if current_user.role == "student":
+        if not _can_student_access_experiment(db, current_user.id, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this experiment",
+            )
         sub = (
             db.query(Submission)
             .filter(
@@ -459,6 +613,12 @@ def get_experiment(
         )
         if sub is not None:
             my_submission = _to_submission_out(sub)
+    elif current_user.role == "faculty":
+        if not _can_faculty_access_experiment(db, current_user.id, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not assigned to this experiment's lab and batch",
+            )
 
     return ExperimentDetailOut(
         id=exp.id,
@@ -468,6 +628,8 @@ def get_experiment(
         description=exp.description,
         algorithm=exp.algorithm,
         experiment_date=exp.experiment_date,
+        lab_id=exp.lab_id,
+        batch_id=exp.batch_id,
         created_at=exp.created_at,
         my_submission=my_submission,
     )
@@ -483,7 +645,14 @@ def create_experiment(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """Create a new lab experiment (faculty only)."""
+    """Create a new lab experiment scoped to an assigned (lab, batch) (faculty only)."""
+    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
+    if (payload.lab_id, payload.batch_id) not in _get_faculty_lab_batch_pairs(db, faculty.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only create experiments for your assigned labs and batches",
+        )
+
     existing = (
         db.query(Experiment)
         .filter(Experiment.number == payload.number)
@@ -502,6 +671,8 @@ def create_experiment(
         description=payload.description.strip(),
         algorithm=payload.algorithm.strip(),
         experiment_date=payload.experiment_date,
+        lab_id=payload.lab_id,
+        batch_id=payload.batch_id,
         created_by=faculty.id,
     )
     db.add(exp)
@@ -516,6 +687,8 @@ def create_experiment(
         description=exp.description,
         algorithm=exp.algorithm,
         experiment_date=exp.experiment_date,
+        lab_id=exp.lab_id,
+        batch_id=exp.batch_id,
         created_at=exp.created_at,
         my_submission=None,
     )
@@ -528,12 +701,17 @@ def update_experiment_date(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """Set or edit an experiment's date (faculty only)."""
+    """Set or edit an experiment's date (assigned faculty only)."""
     exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
     if exp is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Experiment not found",
+        )
+    if not _can_faculty_access_experiment(db, faculty.id, exp):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage experiments for your assigned labs and batches",
         )
 
     exp.experiment_date = payload.experiment_date
@@ -547,6 +725,8 @@ def update_experiment_date(
         description=exp.description,
         algorithm=exp.algorithm,
         experiment_date=exp.experiment_date,
+        lab_id=exp.lab_id,
+        batch_id=exp.batch_id,
         created_at=exp.created_at,
         my_submission=None,
     )
@@ -568,6 +748,11 @@ def submit_experiment(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Experiment not found",
+        )
+    if not _can_student_access_experiment(db, student.id, exp):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only submit to experiments in your enrolled batches",
         )
 
     # Backend executes the code itself in Docker; abort with 503 if unavailable
@@ -655,9 +840,10 @@ def list_submissions(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """List student submissions from the faculty member's assigned batches."""
+    """List student submissions from the faculty member's assigned labs and batches."""
     allowed_student_ids = _get_faculty_student_ids(db, faculty.id)
-    if not allowed_student_ids:
+    allowed_pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
+    if not allowed_student_ids or not allowed_pairs:
         return []
 
     query = (
@@ -669,7 +855,13 @@ def list_submissions(
     if experiment_id is not None:
         query = query.filter(Submission.experiment_id == experiment_id)
 
-    rows = query.order_by(Submission.submitted_at.desc()).all()
+    rows = [
+        (sub, exp, stu)
+        for sub, exp, stu in query.order_by(Submission.submitted_at.desc()).all()
+        if exp.lab_id is not None
+        and exp.batch_id is not None
+        and (exp.lab_id, exp.batch_id) in allowed_pairs
+    ]
     return [
         FacultySubmissionOut(
             id=sub.id,
@@ -707,10 +899,15 @@ def review_submission(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found",
         )
-    if sub.student_id not in _get_faculty_student_ids(db, faculty.id):
+    exp = db.query(Experiment).filter(Experiment.id == sub.experiment_id).first()
+    if (
+        sub.student_id not in _get_faculty_student_ids(db, faculty.id)
+        or exp is None
+        or not _can_faculty_access_experiment(db, faculty.id, exp)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only review submissions from students in your assigned batches",
+            detail="You can only review submissions from students in your assigned labs and batches",
         )
 
     now = utc_now()
@@ -804,8 +1001,18 @@ def list_experiment_versions(
         .filter(SubmissionVersion.experiment_id == exp.id)
     )
     if current_user.role == "student":
+        if not _can_student_access_experiment(db, current_user.id, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this experiment",
+            )
         query = query.filter(SubmissionVersion.student_id == current_user.id)
     elif current_user.role == "faculty":
+        if not _can_faculty_access_experiment(db, current_user.id, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not assigned to this experiment's lab and batch",
+            )
         allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
         if not allowed_student_ids:
             return []
@@ -839,20 +1046,29 @@ def list_submission_versions(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found",
         )
-    if current_user.role == "student" and sub.student_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only view versions of your own submissions",
-        )
-    if (
-        current_user.role == "faculty"
-        and sub.student_id not in _get_faculty_student_ids(db, current_user.id)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only view versions from students in your assigned batches",
-        )
-    if current_user.role not in ("student", "faculty"):
+    exp = db.query(Experiment).filter(Experiment.id == sub.experiment_id).first()
+    if current_user.role == "student":
+        if sub.student_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only view versions of your own submissions",
+            )
+        if exp is None or not _can_student_access_experiment(db, current_user.id, exp):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this experiment",
+            )
+    elif current_user.role == "faculty":
+        if (
+            sub.student_id not in _get_faculty_student_ids(db, current_user.id)
+            or exp is None
+            or not _can_faculty_access_experiment(db, current_user.id, exp)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only view versions from students in your assigned labs and batches",
+            )
+    else:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Student or faculty access required",
@@ -872,9 +1088,15 @@ def list_submission_versions(
 # --- Record PDF (Milestone 4) ---
 
 
-def _build_student_record_pdf_response(student: User, db: Session) -> Response:
+def _build_student_record_pdf_response(
+    student: User,
+    db: Session,
+    allowed_pairs: Optional[set[tuple[int, int]]] = None,
+) -> Response:
     """Build and return the A4 lab record PDF response for a specific student."""
-    rows = (
+    student_batch_ids = _get_student_batch_ids(db, student.id)
+    active_lab_ids = _get_active_lab_ids(db)
+    all_rows = (
         db.query(Submission, Experiment)
         .join(Experiment, Submission.experiment_id == Experiment.id)
         .filter(
@@ -884,6 +1106,16 @@ def _build_student_record_pdf_response(student: User, db: Session) -> Response:
         .order_by(Experiment.number.asc())
         .all()
     )
+    # Exclude legacy unscoped experiments and anything outside the caller's scope
+    rows = [
+        (sub, exp)
+        for sub, exp in all_rows
+        if exp.lab_id is not None
+        and exp.batch_id is not None
+        and exp.batch_id in student_batch_ids
+        and exp.lab_id in active_lab_ids
+        and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
+    ]
 
     if not rows:
         raise HTTPException(
@@ -980,6 +1212,11 @@ def download_student_record_pdf(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You can only access records for students in your assigned batches",
             )
+        return _build_student_record_pdf_response(
+            target,
+            db,
+            allowed_pairs=_get_faculty_lab_batch_pairs(db, current_user.id),
+        )
     else:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1142,10 +1379,13 @@ def admin_delete_lab(
         db.query(FacultyAssignment).filter(FacultyAssignment.lab_id == lab.id).first()
         is not None
     )
-    if has_assignments:
+    has_experiments = (
+        db.query(Experiment).filter(Experiment.lab_id == lab.id).first() is not None
+    )
+    if has_assignments or has_experiments:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete lab with existing faculty assignments. Deactivate it instead.",
+            detail="Cannot delete lab with existing assignments or experiments. Deactivate it instead.",
         )
 
     db.delete(lab)
@@ -1282,10 +1522,13 @@ def admin_delete_batch(
         db.query(StudentEnrollment).filter(StudentEnrollment.batch_id == batch.id).first()
         is not None
     )
-    if has_assignments or has_enrollments:
+    has_experiments = (
+        db.query(Experiment).filter(Experiment.batch_id == batch.id).first() is not None
+    )
+    if has_assignments or has_enrollments or has_experiments:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete batch with existing assignments or student enrollments. Deactivate it instead.",
+            detail="Cannot delete batch with existing assignments, enrollments, or experiments. Deactivate it instead.",
         )
 
     db.delete(batch)
@@ -1666,3 +1909,38 @@ def admin_delete_enrollment(
     db.delete(enrollment)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.patch("/admin/experiments/{experiment_id}/scope", response_model=ExperimentDetailOut)
+def admin_update_experiment_scope(
+    experiment_id: int,
+    payload: ExperimentScopeUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign or migrate an experiment to an active (lab, batch) (admin only)."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
+
+    exp.lab_id = payload.lab_id
+    exp.batch_id = payload.batch_id
+    db.commit()
+    db.refresh(exp)
+    return ExperimentDetailOut(
+        id=exp.id,
+        number=exp.number,
+        title=exp.title,
+        aim=exp.aim,
+        description=exp.description,
+        algorithm=exp.algorithm,
+        experiment_date=exp.experiment_date,
+        lab_id=exp.lab_id,
+        batch_id=exp.batch_id,
+        created_at=exp.created_at,
+        my_submission=None,
+    )
