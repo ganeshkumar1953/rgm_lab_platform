@@ -5,6 +5,7 @@ import {
   fetchExperiments,
   fetchSubmissions,
   reviewSubmission,
+  updateExperimentDate,
 } from "./api.js";
 
 const STATUS_LABELS = {
@@ -25,12 +26,14 @@ export default function FacultyPage({ user, onLogout }) {
   const [submissions, setSubmissions] = useState([]);
   const [filterExpId, setFilterExpId] = useState("");
   const [comments, setComments] = useState({}); // { [submissionId]: string }
+  const [expDates, setExpDates] = useState({}); // { [experimentId]: "YYYY-MM-DD" }
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
   // Create experiment form state
   const [number, setNumber] = useState("");
   const [title, setTitle] = useState("");
+  const [experimentDate, setExperimentDate] = useState("");
   const [aim, setAim] = useState("");
   const [description, setDescription] = useState("");
   const [algorithm, setAlgorithm] = useState("");
@@ -47,6 +50,11 @@ export default function FacultyPage({ user, onLogout }) {
       ]);
       setExperiments(expList);
       setSubmissions(subList);
+      const initialDates = {};
+      for (const exp of expList) {
+        initialDates[exp.id] = exp.experiment_date || "";
+      }
+      setExpDates(initialDates);
       const initialComments = {};
       for (const sub of subList) {
         initialComments[sub.id] = sub.faculty_comment || "";
@@ -77,9 +85,11 @@ export default function FacultyPage({ user, onLogout }) {
         aim,
         description,
         algorithm,
+        experiment_date: experimentDate,
       });
       setNumber("");
       setTitle("");
+      setExperimentDate("");
       setAim("");
       setDescription("");
       setAlgorithm("");
@@ -89,6 +99,26 @@ export default function FacultyPage({ user, onLogout }) {
       setError(err.message);
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function handleSaveDate(experimentId) {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const value = expDates[experimentId] || "";
+    if (!value) {
+      setError("Please select a valid experiment date.");
+      return;
+    }
+
+    setError("");
+    setNotice("");
+    try {
+      await updateExperimentDate(token, experimentId, value);
+      setNotice("Experiment date saved.");
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
     }
   }
 
@@ -192,6 +222,17 @@ export default function FacultyPage({ user, onLogout }) {
                   />
                 </div>
                 <div className="field">
+                  <label htmlFor="exp-date">Experiment Date</label>
+                  <input
+                    id="exp-date"
+                    type="date"
+                    className="dark-input"
+                    value={experimentDate}
+                    onChange={(e) => setExperimentDate(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
                   <label htmlFor="exp-aim">Aim</label>
                   <textarea
                     id="exp-aim"
@@ -248,6 +289,36 @@ export default function FacultyPage({ user, onLogout }) {
                         {exp.submission_count ?? 0} submission
                         {exp.submission_count === 1 ? "" : "s"}
                       </span>
+                    </div>
+                    <div className="item-actions" style={{ marginTop: "0.75rem" }}>
+                      <label htmlFor={`date-${exp.id}`} className="muted-sm">
+                        Experiment date:
+                      </label>
+                      <input
+                        id={`date-${exp.id}`}
+                        type="date"
+                        className="dark-input"
+                        style={{ width: "auto" }}
+                        value={expDates[exp.id] ?? ""}
+                        onChange={(e) =>
+                          setExpDates((prev) => ({
+                            ...prev,
+                            [exp.id]: e.target.value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="primary-sm-btn"
+                        onClick={() => handleSaveDate(exp.id)}
+                      >
+                        Save date
+                      </button>
+                      {!exp.experiment_date && (
+                        <span className="status-badge status-changes_requested">
+                          Date missing
+                        </span>
+                      )}
                     </div>
                   </div>
                 ))}

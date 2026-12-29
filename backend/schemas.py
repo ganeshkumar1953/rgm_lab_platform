@@ -1,6 +1,6 @@
 """Pydantic request and response schemas."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,6 +63,13 @@ class ExperimentCreate(BaseModel):
     aim: str = Field(..., min_length=1)
     description: str = Field(..., min_length=1)
     algorithm: str = Field(..., min_length=1)
+    experiment_date: date
+
+
+class ExperimentDateUpdate(BaseModel):
+    """Payload for PATCH /experiments/{experiment_id} (faculty only)."""
+
+    experiment_date: date
 
 
 class SubmissionOut(BaseModel):
@@ -100,6 +107,7 @@ class ExperimentSummaryOut(BaseModel):
     aim: str
     description: str
     algorithm: str
+    experiment_date: Optional[date] = None
     created_at: datetime
     # Student-specific fields (None for faculty)
     my_status: Optional[Literal["not_started", "submitted", "approved", "changes_requested"]] = None
@@ -118,6 +126,7 @@ class ExperimentDetailOut(BaseModel):
     aim: str
     description: str
     algorithm: str
+    experiment_date: Optional[date] = None
     created_at: datetime
     my_submission: Optional[SubmissionOut] = None
 

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -47,6 +48,7 @@ class Experiment(Base):
     aim = Column(Text, nullable=False)
     description = Column(Text, nullable=False)
     algorithm = Column(Text, nullable=False)
+    experiment_date = Column(Date, nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime, nullable=False, default=utc_now)
 

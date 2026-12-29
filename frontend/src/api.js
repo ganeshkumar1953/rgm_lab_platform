@@ -68,6 +68,15 @@ export function createExperiment(token, payload) {
   });
 }
 
+/** Call PATCH /experiments/{id} (faculty only) to set or edit experiment_date. */
+export function updateExperimentDate(token, experimentId, experimentDate) {
+  return apiRequest(`/experiments/${experimentId}`, {
+    method: "PATCH",
+    token,
+    body: { experiment_date: experimentDate },
+  });
+}
+
 /** Call POST /experiments/{id}/submit (student only; backend runs code itself). */
 export function submitExperiment(token, experimentId, code, result) {
   return apiRequest(`/experiments/${experimentId}/submit`, {

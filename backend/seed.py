@@ -5,25 +5,13 @@ from sqlalchemy.orm import Session
 from auth import hash_password
 from models import Experiment, User
 
-# Initial accounts created automatically if their reg_no is not yet in the DB
+# Only seed the faculty account; students are imported via import_students.py
 SEED_USERS = [
     {
         "name": "Dr. Priya Nair",
         "reg_no": "FAC001",
         "password": "faculty123",
         "role": "faculty",
-    },
-    {
-        "name": "Arun Kumar",
-        "reg_no": "STU001",
-        "password": "student123",
-        "role": "student",
-    },
-    {
-        "name": "Meera Devi",
-        "reg_no": "STU002",
-        "password": "student123",
-        "role": "student",
     },
 ]
 

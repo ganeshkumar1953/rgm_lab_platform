@@ -23,6 +23,7 @@ from record_pdf import build_record_pdf
 from runner import run_python_code
 from schemas import (
     ExperimentCreate,
+    ExperimentDateUpdate,
     ExperimentDetailOut,
     ExperimentSummaryOut,
     FacultySubmissionOut,
@@ -39,10 +40,39 @@ from schemas import (
 from seed import seed_experiments, seed_users
 
 
+def _migrate_db() -> None:
+    """Apply safe, idempotent schema and data updates without losing existing rows."""
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(experiments)"))
+        ]
+        if "experiment_date" not in cols:
+            conn.execute(
+                text("ALTER TABLE experiments ADD COLUMN experiment_date DATE")
+            )
+
+        # Rename legacy demo student IDs to college-style register numbers in place
+        for old_reg, new_reg in (("STU001", "24091A0579"), ("STU002", "24091A0580")):
+            old_row = conn.execute(
+                text("SELECT id FROM users WHERE reg_no = :old"), {"old": old_reg}
+            ).fetchone()
+            new_row = conn.execute(
+                text("SELECT id FROM users WHERE reg_no = :new"), {"new": new_reg}
+            ).fetchone()
+            if old_row is not None and new_row is None:
+                conn.execute(
+                    text("UPDATE users SET reg_no = :new WHERE id = :id"),
+                    {"new": new_reg, "id": old_row[0]},
+                )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Create missing tables and seed default users and experiments on startup."""
+    """Create/migrate tables and seed faculty & experiments on startup."""
     Base.metadata.create_all(bind=engine)
+    _migrate_db()
     db = SessionLocal()
     try:
         seed_users(db)
@@ -179,6 +209,7 @@ def list_experiments(
                     aim=exp.aim,
                     description=exp.description,
                     algorithm=exp.algorithm,
+                    experiment_date=exp.experiment_date,
                     created_at=exp.created_at,
                     my_status=sub.status if sub else "not_started",
                     my_faculty_comment=sub.faculty_comment if sub else "",
@@ -200,6 +231,7 @@ def list_experiments(
                     aim=exp.aim,
                     description=exp.description,
                     algorithm=exp.algorithm,
+                    experiment_date=exp.experiment_date,
                     created_at=exp.created_at,
                     submission_count=count,
                 )
@@ -242,6 +274,7 @@ def get_experiment(
         aim=exp.aim,
         description=exp.description,
         algorithm=exp.algorithm,
+        experiment_date=exp.experiment_date,
         created_at=exp.created_at,
         my_submission=my_submission,
     )
@@ -275,6 +308,7 @@ def create_experiment(
         aim=payload.aim.strip(),
         description=payload.description.strip(),
         algorithm=payload.algorithm.strip(),
+        experiment_date=payload.experiment_date,
         created_by=faculty.id,
     )
     db.add(exp)
@@ -288,6 +322,38 @@ def create_experiment(
         aim=exp.aim,
         description=exp.description,
         algorithm=exp.algorithm,
+        experiment_date=exp.experiment_date,
+        created_at=exp.created_at,
+        my_submission=None,
+    )
+
+
+@app.patch("/experiments/{experiment_id}", response_model=ExperimentDetailOut)
+def update_experiment_date(
+    experiment_id: int,
+    payload: ExperimentDateUpdate,
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Set or edit an experiment's date (faculty only)."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+
+    exp.experiment_date = payload.experiment_date
+    db.commit()
+    db.refresh(exp)
+    return ExperimentDetailOut(
+        id=exp.id,
+        number=exp.number,
+        title=exp.title,
+        aim=exp.aim,
+        description=exp.description,
+        algorithm=exp.algorithm,
+        experiment_date=exp.experiment_date,
         created_at=exp.created_at,
         my_submission=None,
     )
@@ -438,6 +504,26 @@ def download_record_pdf(
         .order_by(Experiment.number.asc())
         .all()
     )
+
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one approved experiment is required to download your record.",
+        )
+
+    missing_dates = [
+        f"Exp {exp.number}" for _, exp in rows if exp.experiment_date is None
+    ]
+    if missing_dates:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Cannot download record because experiment date is missing for: "
+                + ", ".join(missing_dates)
+                + ". Ask faculty to set the date."
+            ),
+        )
+
     approved_items = [
         {
             "number": exp.number,
@@ -449,7 +535,7 @@ def download_record_pdf(
             "output": sub.output,
             "stderr": sub.stderr,
             "result": sub.result,
-            "submitted_at": sub.submitted_at,
+            "experiment_date": exp.experiment_date,
         }
         for sub, exp in rows
     ]

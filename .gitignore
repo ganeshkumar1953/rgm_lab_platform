@@ -229,3 +229,6 @@ node_modules/
 *.db
 *.sqlite
 *.sqlite3
+
+# Local student import CSV
+backend/students.csv

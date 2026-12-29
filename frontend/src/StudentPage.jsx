@@ -77,6 +77,18 @@ export default function StudentPage({ user, onLogout }) {
     );
   }
 
+  const approvedExps = experiments.filter((exp) => exp.my_status === "approved");
+  const missingDateExps = approvedExps.filter((exp) => !exp.experiment_date);
+  let downloadBlockReason = "";
+  if (!loading && approvedExps.length === 0) {
+    downloadBlockReason = "At least one approved experiment is required.";
+  } else if (!loading && missingDateExps.length > 0) {
+    downloadBlockReason =
+      "Missing experiment date for Exp " +
+      missingDateExps.map((exp) => exp.number).join(", ") +
+      ".";
+  }
+
   return (
     <div className="lab-page">
       <header className="lab-header">
@@ -98,14 +110,20 @@ export default function StudentPage({ user, onLogout }) {
           <h2 className="section-title" style={{ marginBottom: 0 }}>
             Lab Experiments
           </h2>
-          <button
-            type="button"
-            className="primary-sm-btn"
-            onClick={handleDownloadRecord}
-            disabled={downloading}
-          >
-            {downloading ? "Downloading..." : "Download Record"}
-          </button>
+          <div className="item-actions">
+            {downloadBlockReason && (
+              <span className="muted-sm">{downloadBlockReason}</span>
+            )}
+            <button
+              type="button"
+              className="primary-sm-btn"
+              onClick={handleDownloadRecord}
+              disabled={downloading || loading || Boolean(downloadBlockReason)}
+              title={downloadBlockReason || "Download your lab record PDF"}
+            >
+              {downloading ? "Downloading..." : "Download Record"}
+            </button>
+          </div>
         </div>
         {error && <div className="error">{error}</div>}
         {loading && <p className="muted-sm">Loading experiments...</p>}
@@ -121,7 +139,10 @@ export default function StudentPage({ user, onLogout }) {
               <div key={exp.id} className="item-card">
                 <div className="item-card-top">
                   <div>
-                    <span className="exp-number">Exp {exp.number}</span>
+                    <span className="exp-number">
+                      Exp {exp.number}
+                      {exp.experiment_date ? ` · ${exp.experiment_date}` : " · Date not set"}
+                    </span>
                     <h3 className="item-title">{exp.title}</h3>
                     <p className="item-desc">{exp.aim}</p>
                     {exp.my_faculty_comment && (

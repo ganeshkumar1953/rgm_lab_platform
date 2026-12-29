@@ -577,10 +577,10 @@ def _draw_experiment_page_chrome(
         fill=0,
     )
 
-    # Registration number ONLY (no label) outside the border at top right
+    # Registration number ONLY (no label) outside the border at top center
     canvas.setFont("Helvetica-Bold", 9.5)
     canvas.setFillColor(BLACK_INK)
-    canvas.drawRightString(PAGE_W - EXP_BORDER_MX, PAGE_H - EXP_BORDER_MY + 8, reg_no)
+    canvas.drawCentredString(PAGE_W / 2.0, PAGE_H - EXP_BORDER_MY + 8, reg_no)
 
     # Page number centered at bottom, starting at 1 from the first experiment page
     if first_exp_doc_page is not None:
@@ -873,8 +873,8 @@ def _render_pdf_pass(
     table_data = [headers]
 
     for idx, item in enumerate(items_list, start=1):
-        submitted_at = item.get("submitted_at")
-        date_str = submitted_at.strftime("%d/%m/%y") if submitted_at else ""
+        exp_date = item.get("experiment_date")
+        date_str = exp_date.strftime("%d/%m/%y") if exp_date else ""
         title_text = escape(str(item.get("title", "")))
         page_range = page_ranges.get(idx, "")
         table_data.append(
@@ -935,10 +935,10 @@ def _render_pdf_pass(
 
         exp_no = item.get("number", idx)
         title_text = escape(str(item.get("title", "")))
-        submitted_at = item.get("submitted_at")
-        date_str = submitted_at.strftime("%d/%m/%y") if submitted_at else ""
+        exp_date = item.get("experiment_date")
+        date_str = exp_date.strftime("%d/%m/%y") if exp_date else ""
 
-        # Top header: Exp No. (left), Title (center), Submission date (right)
+        # Top header: Exp No. (left), Title (center), Experiment date (right)
         hdr_table = Table(
             [
                 [

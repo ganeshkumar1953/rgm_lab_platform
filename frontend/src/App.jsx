@@ -94,7 +94,7 @@ export default function App() {
               type="text"
               value={regNo}
               onChange={(e) => setRegNo(e.target.value)}
-              placeholder="e.g. STU001 or FAC001"
+              placeholder="e.g. 24091A0579 or FAC001"
               required
             />
           </div>
