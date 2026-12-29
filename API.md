@@ -194,6 +194,40 @@ Request size limits:
 
 ---
 
+## Private Student Drafts
+
+### `GET /experiments/{experiment_id}/draft`
+- **Role:** `student` only (must have active batch/lab access to the experiment)
+- **Notes:** Returns only the logged-in student's own private draft (`null` if no draft has been saved yet). Completely separate from official submissions and submission versions. Faculty and admin users receive `403 Forbidden`.
+- **Response (`200 OK`):** `DraftOut` object or `null`:
+  ```json
+  {
+    "id": 1,
+    "experiment_id": 1,
+    "student_id": 2,
+    "code": "print('wip')",
+    "result": "",
+    "created_at": "2026-12-29T08:45:00",
+    "updated_at": "2026-12-29T08:46:12"
+  }
+  ```
+- **Errors:** `403 Forbidden` for faculty/admin or inaccessible/unscoped experiments; `404 Not Found` if experiment does not exist.
+
+### `PUT /experiments/{experiment_id}/draft`
+- **Role:** `student` only (must have active batch/lab access to the experiment)
+- **Notes:** Autosave-friendly upsert of the student's private `code` and `result` draft. Updates `updated_at` without executing code or creating/modifying any `submissions` or `submission_versions` row.
+- **Request:**
+  ```json
+  {
+    "code": "print('wip')",
+    "result": "Draft notes"
+  }
+  ```
+- **Response (`200 OK`):** `DraftOut` object.
+- **Errors:** `403 Forbidden` for faculty/admin or inaccessible/unscoped experiments; `404 Not Found` if experiment does not exist; `422 Unprocessable Content` if `code` (>100,000 chars) or `result` (>20,000 chars) exceeds limits.
+
+---
+
 ## Submissions
 
 ### `POST /experiments/{experiment_id}/submit`

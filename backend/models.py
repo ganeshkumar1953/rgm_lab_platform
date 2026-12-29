@@ -187,3 +187,20 @@ class SubmissionVersion(Base):
     submitted_at = Column(DateTime, nullable=False, default=utc_now)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
+
+
+class StudentDraft(Base):
+    """Private, persistent student code draft per experiment (separate from submissions)."""
+
+    __tablename__ = "student_drafts"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "student_id", name="uq_draft_exp_student"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    code = Column(Text, nullable=False, default="")
+    result = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+    updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)

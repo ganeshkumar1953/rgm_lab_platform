@@ -180,6 +180,27 @@ class SubmissionReviewRequest(BaseModel):
     comment: str = Field("", max_length=MAX_COMMENT_CHARS)
 
 
+class DraftUpsertRequest(BaseModel):
+    """Autosave-friendly payload for PUT /experiments/{experiment_id}/draft."""
+
+    code: str = Field("", max_length=MAX_CODE_CHARS)
+    result: str = Field("", max_length=MAX_RESULT_CHARS)
+
+
+class DraftOut(BaseModel):
+    """Private student code draft representation."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    experiment_id: int
+    student_id: int
+    code: str
+    result: str
+    created_at: datetime
+    updated_at: datetime
+
+
 # --- Admin & Classroom Management Schemas ---
 
 

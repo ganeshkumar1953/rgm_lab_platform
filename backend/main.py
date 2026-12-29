@@ -26,6 +26,7 @@ from models import (
     Experiment,
     FacultyAssignment,
     Lab,
+    StudentDraft,
     StudentEnrollment,
     Submission,
     SubmissionVersion,
@@ -46,6 +47,8 @@ from schemas import (
     BatchCreate,
     BatchOut,
     BatchUpdate,
+    DraftOut,
+    DraftUpsertRequest,
     ExperimentCreate,
     ExperimentDateUpdate,
     ExperimentDetailOut,
@@ -736,6 +739,87 @@ def update_experiment_date(
         created_at=exp.created_at,
         my_submission=None,
     )
+
+
+    return _to_submission_out(sub)
+
+
+# --- Private Student Code Drafts (Milestone 2F) ---
+
+
+def _get_accessible_experiment_for_student(
+    db: Session,
+    experiment_id: int,
+    student_id: int,
+) -> Experiment:
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+    if not _can_student_access_experiment(db, student_id, exp):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this experiment",
+        )
+    return exp
+
+
+@app.get("/experiments/{experiment_id}/draft", response_model=Optional[DraftOut])
+def get_student_draft(
+    experiment_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Fetch the logged-in student's private draft for an accessible experiment."""
+    exp = _get_accessible_experiment_for_student(db, experiment_id, student.id)
+    return (
+        db.query(StudentDraft)
+        .filter(
+            StudentDraft.experiment_id == exp.id,
+            StudentDraft.student_id == student.id,
+        )
+        .first()
+    )
+
+
+@app.put("/experiments/{experiment_id}/draft", response_model=DraftOut)
+def save_student_draft(
+    experiment_id: int,
+    payload: DraftUpsertRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Create or update the logged-in student's private draft (autosave-friendly)."""
+    exp = _get_accessible_experiment_for_student(db, experiment_id, student.id)
+    now = utc_now()
+    draft = (
+        db.query(StudentDraft)
+        .filter(
+            StudentDraft.experiment_id == exp.id,
+            StudentDraft.student_id == student.id,
+        )
+        .first()
+    )
+    if draft is None:
+        draft = StudentDraft(
+            experiment_id=exp.id,
+            student_id=student.id,
+            code=payload.code,
+            result=payload.result,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(draft)
+    else:
+        draft.code = payload.code
+        draft.result = payload.result
+        draft.updated_at = now
+
+    db.commit()
+    db.refresh(draft)
+    return draft
 
 
 # --- Submissions ---

@@ -1928,3 +1928,144 @@ def test_allocation_pdf_preview_matching_and_apply(client: TestClient):
     ).json()
     assert prev2["valid_count"] == 0
     assert prev2["duplicate_count"] == 3
+
+
+# --- Backend Milestone 2F Tests: Private Student Code Drafts ---
+
+
+def test_student_drafts_ownership_isolation_and_persistence(client: TestClient, monkeypatch):
+    info_a = _assign_student_to_faculty(client, "24091A0501", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    info_b = _assign_student_to_faculty(client, "24091A0502", "FAC001", lab_code="CS301", batch_name="CSE-B")
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    exps = client.get("/experiments", headers=adm).json()
+    exp1_id, exp2_id = exps[0]["id"], exps[1]["id"]
+
+    # Unscoped legacy experiment is blocked for drafts (403); missing experiment -> 404
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).status_code == 403
+    assert client.put(f"/experiments/{exp1_id}/draft", headers=stu1, json={"code": "x=1"}).status_code == 403
+    assert client.get("/experiments/99999/draft", headers=stu1).status_code == 404
+    assert client.put("/experiments/99999/draft", headers=stu1, json={"code": "x=1"}).status_code == 404
+
+    # Scope Exp 1 to CSE-A and Exp 2 to CSE-B
+    _scope_experiment(client, exp1_id, info_a["lab"]["id"], info_a["batch"]["id"])
+    _scope_experiment(client, exp2_id, info_b["lab"]["id"], info_b["batch"]["id"])
+
+    # Unauthenticated, faculty, and admin are blocked
+    assert client.get(f"/experiments/{exp1_id}/draft").status_code in (401, 403)
+    assert client.put(f"/experiments/{exp1_id}/draft", json={"code": "x=1"}).status_code in (401, 403)
+    for headers in (fac, adm):
+        assert client.get(f"/experiments/{exp1_id}/draft", headers=headers).status_code == 403
+        assert client.put(f"/experiments/{exp1_id}/draft", headers=headers, json={"code": "x=1"}).status_code == 403
+
+    # Cross-batch isolation: stu2 (CSE-B) cannot read/write Exp 1 (CSE-A) draft
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu2).status_code == 403
+    assert client.put(f"/experiments/{exp1_id}/draft", headers=stu2, json={"code": "hack"}).status_code == 403
+
+    # Initial GET returns null before any draft is saved
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).json() is None
+
+    # Autosave-friendly PUT (partial/empty code & result allowed) creates draft with timestamps
+    from datetime import datetime, timedelta
+    import models
+
+    t1 = datetime(2026, 7, 1, 10, 0, 0)
+    t2 = t1 + timedelta(minutes=5)
+    ticks = iter([t1, t2])
+    monkeypatch.setattr(main, "utc_now", lambda: next(ticks))
+
+    d1 = client.put(
+        f"/experiments/{exp1_id}/draft",
+        headers=stu1,
+        json={"code": "x = 1\n", "result": ""},
+    )
+    assert d1.status_code == 200, d1.text
+    d1_json = d1.json()
+    assert d1_json["code"] == "x = 1\n"
+    assert d1_json["result"] == ""
+    assert d1_json["created_at"] == d1_json["updated_at"]
+
+    # Second PUT updates code/result and advances updated_at while preserving created_at
+    d2 = client.put(
+        f"/experiments/{exp1_id}/draft",
+        headers=stu1,
+        json={"code": "print('DRAFT_ONLY')", "result": "Draft notes"},
+    )
+    assert d2.status_code == 200, d2.text
+    d2_json = d2.json()
+    assert d2_json["id"] == d1_json["id"]
+    assert d2_json["code"] == "print('DRAFT_ONLY')"
+    assert d2_json["result"] == "Draft notes"
+    assert d2_json["created_at"] == d1_json["created_at"]
+    assert d2_json["updated_at"] > d1_json["updated_at"]
+    monkeypatch.setattr(main, "utc_now", models.utc_now)
+
+    # Persisted on subsequent GET
+    fetched = client.get(f"/experiments/{exp1_id}/draft", headers=stu1)
+    assert fetched.status_code == 200
+    assert fetched.json()["code"] == "print('DRAFT_ONLY')"
+
+    # Drafts remain completely separate from submissions & submission_versions
+    assert client.get(f"/experiments/{exp1_id}", headers=stu1).json()["my_submission"] is None
+    assert client.get(f"/experiments/{exp1_id}/versions", headers=stu1).json() == []
+    assert client.get("/submissions", headers=fac).json() == []
+
+    # Same-batch ownership isolation: enroll stu2 in CSE-A too and verify stu2 has no access to stu1's draft
+    _assign_student_to_faculty(client, "24091A0502", "FAC001", lab_code="CS301", batch_name="CSE-A")
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu2).json() is None
+    client.put(
+        f"/experiments/{exp1_id}/draft",
+        headers=stu2,
+        json={"code": "print('STU2_PRIVATE')", "result": "S2"},
+    )
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).json()["code"] == "print('DRAFT_ONLY')"
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu2).json()["code"] == "print('STU2_PRIVATE')"
+
+    # Official submission does not overwrite draft, and later draft edits do not alter submission/versions
+    monkeypatch.setattr(main, "utc_now", models.utc_now)
+    sub = client.post(
+        f"/experiments/{exp1_id}/submit",
+        headers=stu1,
+        json={"code": "print('OFFICIAL_SUBMIT')", "result": "Official result."},
+    )
+    assert sub.status_code == 200
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).json()["code"] == "print('DRAFT_ONLY')"
+
+    client.put(
+        f"/experiments/{exp1_id}/draft",
+        headers=stu1,
+        json={"code": "print('NEW_WIP_DRAFT')", "result": "WIP"},
+    )
+    assert client.get(f"/experiments/{exp1_id}", headers=stu1).json()["my_submission"]["code"] == "print('OFFICIAL_SUBMIT')"
+    assert client.get(f"/experiments/{exp1_id}/versions", headers=stu1).json()[0]["code"] == "print('OFFICIAL_SUBMIT')"
+
+    # Oversized draft rejected with 422
+    assert (
+        client.put(
+            f"/experiments/{exp1_id}/draft",
+            headers=stu1,
+            json={"code": "x" * 100_001, "result": ""},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            f"/experiments/{exp1_id}/draft",
+            headers=stu1,
+            json={"code": "print(1)", "result": "r" * 20_001},
+        ).status_code
+        == 422
+    )
+
+    # Deactivating enrollment revokes draft access
+    client.patch(
+        f"/admin/enrollments/{info_a['enrollment']['id']}",
+        headers=adm,
+        json={"is_active": False},
+    )
+    assert client.get(f"/experiments/{exp1_id}/draft", headers=stu1).status_code == 403
+    assert client.put(f"/experiments/{exp1_id}/draft", headers=stu1, json={"code": "x=1"}).status_code == 403
