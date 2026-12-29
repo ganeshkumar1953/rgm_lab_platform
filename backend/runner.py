@@ -13,17 +13,23 @@ Security limits per run:
 - Small writable noexec tmpfs at /tmp for headless matplotlib cache/temp files
 - Single-threaded BLAS/OpenMP to stay safely under --pids-limit
 - Container always removed after each run (including on timeout)
+- Abandoned lab-run-* containers cleaned up safely on server startup
 - Never falls back to executing code on the host
+- Raises SandboxUnavailableError when Docker is missing or unreachable
 - At most 3 concurrent runs; extra requests wait on a semaphore
 """
 
+import logging
 import subprocess
 import tempfile
 import threading
 import uuid
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 DOCKER_IMAGE = "rgm-lab-python:3.13"
+CONTAINER_PREFIX = "lab-run-"
 RUN_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_RUNS = 3
 MAX_OUTPUT_BYTES = 100 * 1024  # 100 KB cap per stream (stdout / stderr)
@@ -36,6 +42,54 @@ NON_ROOT_USER = "65534:65534"  # nobody:nogroup
 
 # Allow at most 3 code-execution containers at once; others block and wait
 _run_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the Docker execution backend cannot be reached or used."""
+
+
+def check_docker_available(timeout: int = 5) -> None:
+    """Verify the Docker CLI is installed and the daemon is responding."""
+    try:
+        probe = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise SandboxUnavailableError(
+            "Code execution service is unavailable: Docker is not installed."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxUnavailableError(
+            "Code execution service is unavailable: Docker daemon did not respond."
+        ) from exc
+
+    if probe.returncode != 0:
+        raise SandboxUnavailableError(
+            "Code execution service is unavailable: Docker daemon is not running."
+        )
+
+
+def _is_daemon_error(exit_code: int, stderr_text: str) -> bool:
+    """Detect Docker CLI/daemon infrastructure errors vs. student-code failures."""
+    if exit_code not in (1, 125, 126, 127):
+        return False
+    lower = stderr_text.lower()
+    markers = (
+        "cannot connect to the docker daemon",
+        "failed to connect to the docker api",
+        "error during connect",
+        "permission denied while trying to connect to the docker",
+        "dockerdesktop",
+        "no such file or directory",
+    )
+    return (
+        "docker:" in lower or "npipe://" in lower or "docker.sock" in lower
+    ) and any(m in lower for m in markers)
 
 
 def _drain_stream(stream, limit: int, result: dict) -> None:
@@ -72,7 +126,9 @@ def _decode_stream(result: dict) -> str:
 
 
 def _force_remove_container(container_name: str) -> None:
-    """Force-remove a container by name (safe if already removed by --rm)."""
+    """Force-remove a platform container by name (safe if already removed by --rm)."""
+    if not container_name.startswith(CONTAINER_PREFIX):
+        return
     try:
         subprocess.run(
             ["docker", "rm", "-f", container_name],
@@ -84,11 +140,62 @@ def _force_remove_container(container_name: str) -> None:
         pass
 
 
+def cleanup_abandoned_containers() -> int:
+    """Remove abandoned containers whose name starts with `lab-run-`.
+
+    Never touches unrelated Docker containers. Safely returns 0 if Docker is
+    unavailable so the server can still start for non-execution routes.
+    """
+    try:
+        listing = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                f"name=^/{CONTAINER_PREFIX}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        logger.warning("Skipping startup container cleanup: Docker is unavailable.")
+        return 0
+
+    if listing.returncode != 0:
+        logger.warning("Skipping startup container cleanup: Docker daemon error.")
+        return 0
+
+    removed = 0
+    for raw_name in listing.stdout.splitlines():
+        name = raw_name.strip().lstrip("/")
+        # Double-check prefix in Python before removing anything
+        if not name.startswith(CONTAINER_PREFIX):
+            continue
+        _force_remove_container(name)
+        removed += 1
+
+    if removed:
+        logger.info("Cleaned up %d abandoned %s* container(s).", removed, CONTAINER_PREFIX)
+    return removed
+
+
 def run_python_code(code: str) -> dict:
-    """Execute Python code inside an isolated Docker container (no host fallback)."""
+    """Execute Python code inside an isolated Docker container (no host fallback).
+
+    Raises SandboxUnavailableError if Docker is unavailable.
+    """
+    # Detect Docker availability before queuing/starting execution
+    check_docker_available()
+
     # Wait here if 3 containers are already running
     with _run_semaphore:
-        container_name = f"lab-run-{uuid.uuid4().hex}"
+        container_name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
 
         with tempfile.TemporaryDirectory() as temp_dir:
             script_path = Path(temp_dir) / "main.py"
@@ -184,6 +291,11 @@ def run_python_code(code: str) -> dict:
 
                 stdout_text = _decode_stream(stdout_res)
                 stderr_text = _decode_stream(stderr_res)
+                if not timed_out and _is_daemon_error(exit_code, stderr_text):
+                    raise SandboxUnavailableError(
+                        "Code execution service is unavailable: Docker daemon error."
+                    )
+
                 if timed_out:
                     timeout_msg = (
                         f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
@@ -199,12 +311,10 @@ def run_python_code(code: str) -> dict:
                     "stderr": stderr_text,
                     "exit_code": exit_code,
                 }
-            except FileNotFoundError:
-                return {
-                    "stdout": "",
-                    "stderr": "Docker is not installed or not in PATH. Code was not executed on the host.",
-                    "exit_code": 127,
-                }
+            except FileNotFoundError as exc:
+                raise SandboxUnavailableError(
+                    "Code execution service is unavailable: Docker is not installed."
+                ) from exc
             finally:
                 # Guarantee no leftover container remains even after errors/interrupts
                 _force_remove_container(container_name)

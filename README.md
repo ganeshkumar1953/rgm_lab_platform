@@ -1,15 +1,25 @@
 # College Lab Platform (`rgm_lab_platform`)
 
-A simple web platform for college students to sign in, write Python programs in a dark-theme Monaco code editor, and run them against a FastAPI backend.
+A web platform for college CSE students to sign in, write Python programs in a dark-theme Monaco code editor, run them in an isolated Docker sandbox, submit experiments for faculty review, and download formatted A4 PDF lab records.
 
 Currently includes:
-- **Milestone 1:** JWT authentication (`POST /register`, `POST /login`, `GET /me`) with FastAPI, SQLite, SQLAlchemy, and bcrypt password hashing.
-- **Milestone 2:** Lab page with Monaco editor (dark theme), `Run` button, and `POST /run` executing Python in a temporary folder with a 5-second timeout.
+- **Authentication & RBAC:** JWT login (`POST /login`, `GET /me`) with bcrypt password hashing, `student` and `faculty` roles, and a 5-minute lockout after 5 consecutive wrong passwords per `reg_no`. (Public self-registration is disabled.)
+- **Experiments & Submissions:** Faculty create experiments with `experiment_date`, review student submissions (`approved` / `changes_requested` with comments), and view version history. Students see only their own work, keep immutable version history across resubmissions, and submit server-executed code.
+- **Docker ML Sandbox:** `POST /run` and `POST /experiments/{id}/submit` execute Python inside the local `rgm-lab-python:3.13` image (`numpy`, `pandas`, `matplotlib` headless via `Agg`, `seaborn`, `scikit-learn`, `scipy` — exact versions pinned in `backend/sandbox/requirements.txt`).
+- **Lab Record PDF:** Individual A4 PDF export (`GET /record/pdf`) with Title, Certificate, Index (auto page ranges), and bordered Experiment pages using `experiment_date`. Blocked until at least one approved experiment exists and every approved experiment has a date.
 
-## Important Notes
+## Sandbox Limits & Safety
 
-- **Seed accounts are for local demo only:** the default faculty account (`FAC001` / `faculty123`) is seeded on startup; students are imported via `backend/import_students.py` from `backend/students.csv`. Do not use demo credentials in production.
-- **Docker sandbox:** `POST /run` and `POST /experiments/{id}/submit` execute Python inside the local `rgm-lab-python:3.13` image (`numpy`, `pandas`, `matplotlib` headless via `Agg`, `seaborn`, `scikit-learn`, `scipy`) with no network, non-root user, read-only root/code mount, 512 MB RAM, 1 CPU, 64 PIDs limit, 15-second timeout, and at most 3 concurrent runs.
+- **No network access** (`--network none`), **non-root** user (`65534:65534`), **read-only** root filesystem and `/code` mount, small `noexec,nosuid` `/tmp` tmpfs (`64m`).
+- **Resources:** `512 MB` RAM (no swap), `1` CPU core, `64` PIDs limit, `15s` wall-clock timeout, single-threaded BLAS/OpenMP.
+- **Output cap:** `stdout` and `stderr` are streamed and capped at `100 KB` each (with a truncation note).
+- **Concurrency & cleanup:** At most `3` concurrent containers; extra runs wait. Containers are removed after each run (including on timeout), and abandoned `lab-run-*` containers are cleaned up on server startup.
+- **Failure handling:** Never falls back to executing code on the host. Returns HTTP `503 Service Unavailable` when Docker is unavailable and never saves daemon errors as submissions.
+
+## Database & Important Notes
+
+- **SQLite integrity:** Foreign-key enforcement (`PRAGMA foreign_keys=ON`), `WAL` journal mode, and `busy_timeout=5000` are enabled on every SQLAlchemy connection.
+- **Seed accounts are for local demo only:** the default faculty account (`FAC001` / `faculty123`) is seeded on startup. Students are imported via `backend/import_students.py` from `backend/students.csv` (gitignored). Do not use demo credentials in production.
 - **JWT secret:** set `JWT_SECRET_KEY` in your environment for persistent sessions across restarts. If omitted, a random secret is generated per server start.
 
 ## Build the Sandbox Docker Image (required once)
@@ -24,13 +34,13 @@ docker build -t rgm-lab-python:3.13 backend\sandbox
 
 Open two PowerShell terminals.
 
-**Terminal 1 — Backend (`http://localhost:8000`):**
+**Terminal 1 — Backend (`http://0.0.0.0:8000`):**
 ```powershell
 cd d:\College_Lab_Platform\backend
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload --port 8000
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-**Terminal 2 — Frontend (`http://localhost:5173`):**
+**Terminal 2 — Frontend (`http://0.0.0.0:5173`):**
 ```powershell
 cd d:\College_Lab_Platform\frontend
 npm run dev
@@ -41,9 +51,23 @@ Optional — set a persistent JWT secret before starting the backend:
 $env:JWT_SECRET_KEY = "replace-with-a-strong-random-secret"
 ```
 
+Optional — import students from `backend\students.csv` (`reg_no,name[,password]`):
+```powershell
+cd d:\College_Lab_Platform\backend
+.\.venv\Scripts\python.exe import_students.py
+```
+
+## Run Tests (PowerShell)
+
+Make sure Docker Desktop is running first:
+```powershell
+cd d:\College_Lab_Platform
+backend\.venv\Scripts\python.exe -m pytest backend\tests -v
+```
+
 ## Backup and Restore (SQLite)
 
-Create a safe, timestamped snapshot in `backups/` (works even while the backend is running):
+Create a safe, timestamped snapshot in `backups/` (works even while the backend is running, including in WAL mode):
 ```powershell
 cd d:\College_Lab_Platform\backend
 .\.venv\Scripts\python.exe backup.py

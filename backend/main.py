@@ -21,7 +21,11 @@ from auth import (
 from database import Base, SessionLocal, engine, get_db
 from models import Experiment, Submission, SubmissionVersion, User, utc_now
 from record_pdf import build_record_pdf
-from runner import run_python_code
+from runner import (
+    SandboxUnavailableError,
+    cleanup_abandoned_containers,
+    run_python_code,
+)
 from schemas import (
     ExperimentCreate,
     ExperimentDateUpdate,
@@ -117,9 +121,10 @@ def _migrate_db() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Create/migrate tables and seed faculty & experiments on startup."""
+    """Create/migrate tables, clean abandoned sandbox containers, and seed defaults."""
     Base.metadata.create_all(bind=engine)
     _migrate_db()
+    cleanup_abandoned_containers()
     db = SessionLocal()
     try:
         seed_users(db)
@@ -255,8 +260,14 @@ def run_code(
     payload: RunCodeRequest,
     current_user: User = Depends(get_current_user),
 ):
-    """Run Python code inside a temporary folder with a 5-second timeout."""
-    result = run_python_code(payload.code)
+    """Run Python code inside the isolated Docker sandbox (15s timeout)."""
+    try:
+        result = run_python_code(payload.code)
+    except SandboxUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
     return RunCodeResponse(**result)
 
 
@@ -458,8 +469,14 @@ def submit_experiment(
             detail="Experiment not found",
         )
 
-    # Backend executes the code itself instead of trusting client-provided output
-    run_result = run_python_code(payload.code)
+    # Backend executes the code itself in Docker; abort with 503 if unavailable
+    try:
+        run_result = run_python_code(payload.code)
+    except SandboxUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
     now = utc_now()
 
     sub = (

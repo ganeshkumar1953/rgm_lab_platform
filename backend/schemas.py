@@ -6,11 +6,19 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
+# Request size limits to protect server memory and database storage
+MAX_CODE_CHARS = 100_000
+MAX_RESULT_CHARS = 20_000
+MAX_TEXT_FIELD_CHARS = 20_000
+MAX_AIM_CHARS = 5_000
+MAX_COMMENT_CHARS = 5_000
+
+
 class LoginRequest(BaseModel):
     """Payload for POST /login."""
 
-    reg_no: str
-    password: str
+    reg_no: str = Field(..., max_length=50)
+    password: str = Field(..., max_length=128)
 
 
 class TokenResponse(BaseModel):
@@ -35,7 +43,7 @@ class RunCodeRequest(BaseModel):
     """Payload for POST /run (Python only)."""
 
     language: Literal["python"]
-    code: str
+    code: str = Field(..., max_length=MAX_CODE_CHARS)
 
 
 class RunCodeResponse(BaseModel):
@@ -51,9 +59,9 @@ class ExperimentCreate(BaseModel):
 
     number: int = Field(..., ge=1)
     title: str = Field(..., min_length=1, max_length=200)
-    aim: str = Field(..., min_length=1)
-    description: str = Field(..., min_length=1)
-    algorithm: str = Field(..., min_length=1)
+    aim: str = Field(..., min_length=1, max_length=MAX_AIM_CHARS)
+    description: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
+    algorithm: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
     experiment_date: date
 
 
@@ -148,12 +156,12 @@ class ExperimentDetailOut(BaseModel):
 class SubmissionCreate(BaseModel):
     """Payload for POST /experiments/{experiment_id}/submit (student only)."""
 
-    code: str = Field(..., min_length=1)
-    result: str = Field(..., min_length=1)
+    code: str = Field(..., min_length=1, max_length=MAX_CODE_CHARS)
+    result: str = Field(..., min_length=1, max_length=MAX_RESULT_CHARS)
 
 
 class SubmissionReviewRequest(BaseModel):
     """Payload for PATCH /submissions/{submission_id}/review (faculty only)."""
 
     status: Literal["approved", "changes_requested"]
-    comment: str = ""
+    comment: str = Field("", max_length=MAX_COMMENT_CHARS)

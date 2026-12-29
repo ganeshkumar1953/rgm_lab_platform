@@ -539,3 +539,138 @@ def test_backup_creates_valid_copy(client: TestClient, tmp_path):
         exp_count = conn.execute("SELECT count(*) FROM experiments").fetchone()[0]
     assert user_count == 3
     assert exp_count == 2
+
+
+# --- Backend Hardening Milestone 1 Tests ---
+
+
+def test_docker_unavailable_returns_503_and_saves_no_submission(client: TestClient, monkeypatch):
+    import runner
+
+    def fail_docker(timeout=5):
+        raise runner.SandboxUnavailableError(
+            "Code execution service is unavailable: Docker daemon is not running."
+        )
+
+    monkeypatch.setattr(runner, "check_docker_available", fail_docker)
+
+    stu = _auth_header(client, "24091A0501", "student123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+
+    # /run returns 503 with clear JSON detail
+    run_resp = client.post("/run", headers=stu, json={"language": "python", "code": "print(1)"})
+    assert run_resp.status_code == 503
+    assert "unavailable" in run_resp.json()["detail"].lower()
+
+    # /experiments/{id}/submit returns 503 and creates NO submission or version row
+    exps = client.get("/experiments", headers=stu).json()
+    exp_id = exps[0]["id"]
+    sub_resp = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu,
+        json={"code": "print('should not save')", "result": "Should not save."},
+    )
+    assert sub_resp.status_code == 503
+    assert "unavailable" in sub_resp.json()["detail"].lower()
+
+    assert client.get(f"/experiments/{exp_id}", headers=stu).json()["my_submission"] is None
+    assert client.get(f"/experiments/{exp_id}/versions", headers=stu).json() == []
+    assert client.get("/submissions", headers=fac).json() == []
+
+
+def test_startup_cleanup_only_removes_lab_run_containers(monkeypatch):
+    import runner
+
+    removed_names = []
+
+    class FakeResult:
+        def __init__(self, returncode, stdout="", stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["docker", "ps"]:
+            # Simulate both abandoned platform containers and unrelated containers
+            return FakeResult(
+                0,
+                stdout="lab-run-abc123\nunrelated-db\n/lab-run-def456\nredis-cache\n",
+            )
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            removed_names.append(cmd[3])
+            return FakeResult(0)
+        raise AssertionError(f"Unexpected docker command: {cmd}")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    count = runner.cleanup_abandoned_containers()
+    assert count == 2
+    assert removed_names == ["lab-run-abc123", "lab-run-def456"]
+
+
+def test_sqlite_foreign_keys_and_wal_enabled(client: TestClient):
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    session = client.test_session_local()
+    try:
+        fk_enabled = session.execute(text("PRAGMA foreign_keys")).scalar()
+        journal_mode = session.execute(text("PRAGMA journal_mode")).scalar()
+        assert fk_enabled == 1
+        assert str(journal_mode).lower() == "wal"
+
+        # Inserting a submission referencing a non-existent experiment must fail
+        with pytest.raises(IntegrityError):
+            session.execute(
+                text(
+                    "INSERT INTO submissions "
+                    "(experiment_id, student_id, code, output, stderr, exit_code, result, status, faculty_comment, submitted_at) "
+                    "VALUES (999999, 2, 'print(1)', '', '', 0, 'ok', 'submitted', '', '2026-07-01 00:00:00')"
+                )
+            )
+            session.commit()
+        session.rollback()
+    finally:
+        session.close()
+
+
+def test_oversized_request_payloads_rejected_with_422(client: TestClient):
+    stu = _auth_header(client, "24091A0501", "student123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    exps = client.get("/experiments", headers=stu).json()
+    exp_id = exps[0]["id"]
+
+    huge_code = "x = 1\n" * 20_000  # 120,000 chars > 100,000 limit
+    huge_result = "R" * 20_001
+
+    assert client.post("/run", headers=stu, json={"language": "python", "code": huge_code}).status_code == 422
+    assert (
+        client.post(
+            f"/experiments/{exp_id}/submit",
+            headers=stu,
+            json={"code": huge_code, "result": "ok"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/experiments/{exp_id}/submit",
+            headers=stu,
+            json={"code": "print(1)", "result": huge_result},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/experiments",
+            headers=fac,
+            json={
+                "number": 50,
+                "title": "Too Large",
+                "aim": "A" * 5_001,
+                "description": "d",
+                "algorithm": "alg",
+                "experiment_date": "2026-07-01",
+            },
+        ).status_code
+        == 422
+    )

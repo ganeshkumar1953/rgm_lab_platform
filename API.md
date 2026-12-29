@@ -16,7 +16,16 @@ Common status codes:
 - `401 Unauthorized` — missing, invalid, or expired JWT, or invalid login credentials
 - `403 Forbidden` — authenticated user does not have the required role
 - `404 Not Found` — requested resource does not exist
-- `422 Unprocessable Content` — request body validation error
+- `422 Unprocessable Content` — request body validation error (including oversized fields)
+- `429 Too Many Requests` — login locked after 5 consecutive wrong passwords for the same `reg_no`
+- `503 Service Unavailable` — Docker execution backend is unavailable (never falls back to host execution)
+
+Request size limits:
+- `code`: max `100,000` characters (`POST /run`, `POST /experiments/{experiment_id}/submit`)
+- `result`: max `20,000` characters (`POST /experiments/{experiment_id}/submit`)
+- `description` / `algorithm`: max `20,000` characters (`POST /experiments`)
+- `aim` / `comment`: max `5,000` characters (`POST /experiments`, `PATCH /submissions/{submission_id}/review`)
+- `title`: max `200` characters, `reg_no`: max `50`, `password`: max `128`
 
 ---
 
@@ -62,7 +71,7 @@ Common status codes:
 
 ### `POST /run`
 - **Role:** Any authenticated user (`student` or `faculty`)
-- **Notes:** Executes Python code in an isolated Docker container (no network, 256 MB memory, 1 CPU, 64 PIDs, 5 s timeout, non-root, read-only root/code mount). Max 3 concurrent runs.
+- **Notes:** Executes Python code in the isolated Docker image `rgm-lab-python:3.13` (`numpy`, `pandas`, `matplotlib` headless `Agg`, `seaborn`, `scikit-learn`, `scipy`; no network, `512 MB` memory, `1` CPU, `64` PIDs, `15s` timeout, non-root `65534:65534`, read-only root & `/code` mount, `64 MB` `noexec,nosuid` `/tmp` tmpfs). `stdout` and `stderr` are streamed and capped at `100 KB` each (with `\n... (output truncated at 100 KB)` appended when truncated). Max `3` concurrent runs; abandoned `lab-run-*` containers are cleaned up on startup.
 - **Request:**
   ```json
   {
@@ -78,8 +87,10 @@ Common status codes:
     "exit_code": 0
   }
   ```
-  - On timeout: `exit_code` is `124` and `stderr` includes `Execution timed out after 5 seconds.`
-  - If Docker is unavailable: `exit_code` is `127` (never falls back to host execution).
+  - On timeout: `exit_code` is `124` and `stderr` includes `Execution timed out after 15 seconds.`
+- **Errors:**
+  - `422 Unprocessable Content` — unsupported language or `code` exceeds `100,000` characters
+  - `503 Service Unavailable` — Docker is not installed, not running, or unreachable (never falls back to host execution)
 
 ---
 
@@ -201,7 +212,7 @@ Common status codes:
     "reviewed_at": null
   }
   ```
-- **Errors:** `404 Not Found` if experiment does not exist; `403 Forbidden` for faculty.
+- **Errors:** `404 Not Found` if experiment does not exist; `403 Forbidden` for faculty; `422 Unprocessable Content` if `code` or `result` exceeds size limits; `503 Service Unavailable` if Docker is unavailable (no submission or version is saved).
 
 ### `GET /submissions`
 - **Role:** `faculty` only
