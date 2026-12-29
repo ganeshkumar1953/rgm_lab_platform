@@ -1,5 +1,7 @@
-// Small helper module for calling the FastAPI backend
-const API_BASE_URL = "http://localhost:8000";
+// Use the same host the browser opened (works on both localhost and LAN IPs)
+const API_BASE_URL =
+  import.meta.env.VITE_API_URL ||
+  `${window.location.protocol}//${window.location.hostname}:8000`;
 
 export const TOKEN_KEY = "lab_platform_token";
 
