@@ -500,6 +500,28 @@ def test_sandbox_ml_libraries_and_model_fit(client: TestClient):
     assert "CODE_READONLY" in out and "CODE_WRITABLE" not in out, out
 
 
+def test_sandbox_output_capped_at_100kb(client: TestClient):
+    stu = _auth_header(client, "24091A0501", "student123")
+    # Print ~500 KB each to stdout and stderr
+    flood_code = (
+        "import sys\n"
+        "chunk = 'A' * 1000\n"
+        "for _ in range(500):\n"
+        "    print(chunk)\n"
+        "    print('B' * 1000, file=sys.stderr)\n"
+    )
+    resp = client.post("/run", headers=stu, json={"language": "python", "code": flood_code})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert set(data.keys()) == {"stdout", "stderr", "exit_code"}
+    assert data["exit_code"] == 0
+    assert "output truncated" in data["stdout"].lower()
+    assert "output truncated" in data["stderr"].lower()
+    # Captured payload stays at 100 KB plus the short truncation note
+    assert len(data["stdout"].encode("utf-8")) <= 100 * 1024 + 100
+    assert len(data["stderr"].encode("utf-8")) <= 100 * 1024 + 100
+
+
 # --- Backup helper ---
 
 

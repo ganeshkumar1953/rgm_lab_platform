@@ -7,6 +7,7 @@ Security limits per run:
 - 1 CPU core
 - Process limit (--pids-limit 64)
 - 15-second wall-clock timeout
+- Stdout and stderr capped at 100 KB each while streaming (prevents memory exhaustion)
 - Non-root user (nobody:nogroup / 65534:65534)
 - Read-only root filesystem, only the temp folder mounted read-only at /code
 - Small writable noexec tmpfs at /tmp for headless matplotlib cache/temp files
@@ -25,6 +26,9 @@ from pathlib import Path
 DOCKER_IMAGE = "rgm-lab-python:3.13"
 RUN_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_RUNS = 3
+MAX_OUTPUT_BYTES = 100 * 1024  # 100 KB cap per stream (stdout / stderr)
+READ_CHUNK_BYTES = 4096
+TRUNCATED_NOTE = "\n... (output truncated at 100 KB)"
 MEMORY_LIMIT = "512m"
 CPU_LIMIT = "1"
 PIDS_LIMIT = "64"
@@ -34,13 +38,37 @@ NON_ROOT_USER = "65534:65534"  # nobody:nogroup
 _run_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
 
 
-def _to_text(value: str | bytes | None) -> str:
-    """Safely convert subprocess stdout/stderr (str, bytes, or None) to text."""
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
+def _drain_stream(stream, limit: int, result: dict) -> None:
+    """Read stream in chunks, keeping at most `limit` bytes and discarding the rest."""
+    buf = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = limit - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    truncated = True
+            else:
+                truncated = True
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    result["bytes"] = bytes(buf)
+    result["truncated"] = truncated
+
+
+def _decode_stream(result: dict) -> str:
+    """Decode captured stream bytes to UTF-8 and append a truncation note if capped."""
+    text = result.get("bytes", b"").decode("utf-8", errors="replace")
+    if result.get("truncated"):
+        text += TRUNCATED_NOTE
+    return text
 
 
 def _force_remove_container(container_name: str) -> None:
@@ -117,35 +145,59 @@ def run_python_code(code: str) -> dict:
                 "/code/main.py",
             ]
 
+            stdout_res: dict = {"bytes": b"", "truncated": False}
+            stderr_res: dict = {"bytes": b"", "truncated": False}
+            timed_out = False
+            proc = None
+
             try:
-                result = subprocess.run(
+                proc = subprocess.Popen(
                     docker_cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=RUN_TIMEOUT_SECONDS,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
+                t_out = threading.Thread(
+                    target=_drain_stream,
+                    args=(proc.stdout, MAX_OUTPUT_BYTES, stdout_res),
+                    daemon=True,
+                )
+                t_err = threading.Thread(
+                    target=_drain_stream,
+                    args=(proc.stderr, MAX_OUTPUT_BYTES, stderr_res),
+                    daemon=True,
+                )
+                t_out.start()
+                t_err.start()
+
+                try:
+                    exit_code = proc.wait(timeout=RUN_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    # Kill & remove the container first so its stdout/stderr EOF cleanly
+                    _force_remove_container(container_name)
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    exit_code = 124
+
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+
+                stdout_text = _decode_stream(stdout_res)
+                stderr_text = _decode_stream(stderr_res)
+                if timed_out:
+                    timeout_msg = (
+                        f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
+                    )
+                    stderr_text = (
+                        f"{stderr_text}\n{timeout_msg}".strip()
+                        if stderr_text
+                        else timeout_msg
+                    )
+
                 return {
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                    "exit_code": result.returncode,
-                }
-            except subprocess.TimeoutExpired as exc:
-                partial_stdout = _to_text(exc.stdout)
-                partial_stderr = _to_text(exc.stderr)
-                timeout_msg = (
-                    f"Execution timed out after {RUN_TIMEOUT_SECONDS} seconds."
-                )
-                stderr = (
-                    f"{partial_stderr}\n{timeout_msg}".strip()
-                    if partial_stderr
-                    else timeout_msg
-                )
-                return {
-                    "stdout": partial_stdout,
-                    "stderr": stderr,
-                    "exit_code": 124,
+                    "stdout": stdout_text,
+                    "stderr": stderr_text,
+                    "exit_code": exit_code,
                 }
             except FileNotFoundError:
                 return {
