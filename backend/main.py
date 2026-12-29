@@ -19,7 +19,7 @@ from auth import (
     verify_password,
 )
 from database import Base, SessionLocal, engine, get_db
-from models import Experiment, Submission, User, utc_now
+from models import Experiment, Submission, SubmissionVersion, User, utc_now
 from record_pdf import build_record_pdf
 from runner import run_python_code
 from schemas import (
@@ -34,6 +34,7 @@ from schemas import (
     SubmissionCreate,
     SubmissionOut,
     SubmissionReviewRequest,
+    SubmissionVersionOut,
     TokenResponse,
     UserOut,
 )
@@ -66,6 +67,52 @@ def _migrate_db() -> None:
                     text("UPDATE users SET reg_no = :new WHERE id = :id"),
                     {"new": new_reg, "id": old_row[0]},
                 )
+
+        # Backfill version 1 for any existing submission without version history
+        missing_subs = conn.execute(
+            text(
+                """
+                SELECT s.id, s.experiment_id, s.student_id, s.code, s.output,
+                       s.stderr, s.exit_code, s.result, s.status,
+                       s.faculty_comment, s.submitted_at, s.reviewed_by, s.reviewed_at
+                FROM submissions s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM submission_versions v WHERE v.submission_id = s.id
+                )
+                """
+            )
+        ).fetchall()
+        for row in missing_subs:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO submission_versions (
+                        submission_id, experiment_id, student_id, version_number,
+                        code, output, stderr, exit_code, result, status,
+                        faculty_comment, submitted_at, reviewed_by, reviewed_at
+                    ) VALUES (
+                        :submission_id, :experiment_id, :student_id, 1,
+                        :code, :output, :stderr, :exit_code, :result, :status,
+                        :faculty_comment, :submitted_at, :reviewed_by, :reviewed_at
+                    )
+                    """
+                ),
+                {
+                    "submission_id": row[0],
+                    "experiment_id": row[1],
+                    "student_id": row[2],
+                    "code": row[3],
+                    "output": row[4],
+                    "stderr": row[5],
+                    "exit_code": row[6],
+                    "result": row[7],
+                    "status": row[8],
+                    "faculty_comment": row[9],
+                    "submitted_at": row[10],
+                    "reviewed_by": row[11],
+                    "reviewed_at": row[12],
+                },
+            )
 
 
 @asynccontextmanager
@@ -438,8 +485,10 @@ def submit_experiment(
             submitted_at=now,
         )
         db.add(sub)
+        db.flush()
+        next_version = 1
     else:
-        # Resubmission updates the student's existing row and resets review state
+        # Resubmission updates the active row and appends a new history version
         sub.code = payload.code
         sub.output = run_result["stdout"]
         sub.stderr = run_result["stderr"]
@@ -450,6 +499,32 @@ def submit_experiment(
         sub.submitted_at = now
         sub.reviewed_by = None
         sub.reviewed_at = None
+        db.flush()
+        latest = (
+            db.query(SubmissionVersion)
+            .filter(SubmissionVersion.submission_id == sub.id)
+            .order_by(SubmissionVersion.version_number.desc())
+            .first()
+        )
+        next_version = (latest.version_number + 1) if latest is not None else 1
+
+    # Save an immutable snapshot of this submission attempt
+    db.add(
+        SubmissionVersion(
+            submission_id=sub.id,
+            experiment_id=exp.id,
+            student_id=student.id,
+            version_number=next_version,
+            code=sub.code,
+            output=sub.output,
+            stderr=sub.stderr,
+            exit_code=sub.exit_code,
+            result=sub.result,
+            status="submitted",
+            faculty_comment="",
+            submitted_at=now,
+        )
+    )
 
     db.commit()
     db.refresh(sub)
@@ -510,13 +585,137 @@ def review_submission(
             detail="Submission not found",
         )
 
+    now = utc_now()
+    comment = payload.comment.strip()
     sub.status = payload.status
-    sub.faculty_comment = payload.comment.strip()
+    sub.faculty_comment = comment
     sub.reviewed_by = faculty.id
-    sub.reviewed_at = utc_now()
+    sub.reviewed_at = now
+
+    # Save the review status and comment against the latest version
+    latest_version = (
+        db.query(SubmissionVersion)
+        .filter(SubmissionVersion.submission_id == sub.id)
+        .order_by(SubmissionVersion.version_number.desc())
+        .first()
+    )
+    if latest_version is None:
+        latest_version = SubmissionVersion(
+            submission_id=sub.id,
+            experiment_id=sub.experiment_id,
+            student_id=sub.student_id,
+            version_number=1,
+            code=sub.code,
+            output=sub.output,
+            stderr=sub.stderr,
+            exit_code=sub.exit_code,
+            result=sub.result,
+            status=payload.status,
+            faculty_comment=comment,
+            submitted_at=sub.submitted_at,
+            reviewed_by=faculty.id,
+            reviewed_at=now,
+        )
+        db.add(latest_version)
+    else:
+        latest_version.status = payload.status
+        latest_version.faculty_comment = comment
+        latest_version.reviewed_by = faculty.id
+        latest_version.reviewed_at = now
+
     db.commit()
     db.refresh(sub)
     return _to_submission_out(sub)
+
+
+def _to_version_out(ver: SubmissionVersion, exp: Experiment, stu: User) -> SubmissionVersionOut:
+    """Serialize a SubmissionVersion row with experiment and student details."""
+    return SubmissionVersionOut(
+        id=ver.id,
+        submission_id=ver.submission_id,
+        experiment_id=ver.experiment_id,
+        experiment_number=exp.number,
+        experiment_title=exp.title,
+        student_id=ver.student_id,
+        student_name=stu.name,
+        student_reg_no=stu.reg_no,
+        version_number=ver.version_number,
+        code=ver.code,
+        output=ver.output,
+        stderr=ver.stderr,
+        exit_code=ver.exit_code,
+        result=ver.result,
+        status=ver.status,
+        faculty_comment=ver.faculty_comment,
+        submitted_at=ver.submitted_at,
+        reviewed_at=ver.reviewed_at,
+    )
+
+
+@app.get(
+    "/experiments/{experiment_id}/versions",
+    response_model=list[SubmissionVersionOut],
+)
+def list_experiment_versions(
+    experiment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List submission versions for an experiment (students: own only; faculty: all)."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Experiment not found",
+        )
+
+    query = (
+        db.query(SubmissionVersion, Experiment, User)
+        .join(Experiment, SubmissionVersion.experiment_id == Experiment.id)
+        .join(User, SubmissionVersion.student_id == User.id)
+        .filter(SubmissionVersion.experiment_id == exp.id)
+    )
+    if current_user.role == "student":
+        query = query.filter(SubmissionVersion.student_id == current_user.id)
+
+    rows = query.order_by(
+        SubmissionVersion.student_id.asc(),
+        SubmissionVersion.version_number.desc(),
+    ).all()
+    return [_to_version_out(ver, e, stu) for ver, e, stu in rows]
+
+
+@app.get(
+    "/submissions/{submission_id}/versions",
+    response_model=list[SubmissionVersionOut],
+)
+def list_submission_versions(
+    submission_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List all saved versions of one submission (students: own only; faculty: all)."""
+    sub = db.query(Submission).filter(Submission.id == submission_id).first()
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Submission not found",
+        )
+    if current_user.role == "student" and sub.student_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only view versions of your own submissions",
+        )
+
+    rows = (
+        db.query(SubmissionVersion, Experiment, User)
+        .join(Experiment, SubmissionVersion.experiment_id == Experiment.id)
+        .join(User, SubmissionVersion.student_id == User.id)
+        .filter(SubmissionVersion.submission_id == sub.id)
+        .order_by(SubmissionVersion.version_number.desc())
+        .all()
+    )
+    return [_to_version_out(ver, exp, stu) for ver, exp, stu in rows]
 
 
 # --- Record PDF (Milestone 4) ---
@@ -558,21 +757,33 @@ def download_record_pdf(
             ),
         )
 
-    approved_items = [
-        {
-            "number": exp.number,
-            "title": exp.title,
-            "aim": exp.aim,
-            "description": exp.description,
-            "algorithm": exp.algorithm,
-            "code": sub.code,
-            "output": sub.output,
-            "stderr": sub.stderr,
-            "result": sub.result,
-            "experiment_date": exp.experiment_date,
-        }
-        for sub, exp in rows
-    ]
+    approved_items = []
+    for sub, exp in rows:
+        # Use the latest approved version from history (fallback to active row if missing)
+        latest_approved = (
+            db.query(SubmissionVersion)
+            .filter(
+                SubmissionVersion.submission_id == sub.id,
+                SubmissionVersion.status == "approved",
+            )
+            .order_by(SubmissionVersion.version_number.desc())
+            .first()
+        )
+        source = latest_approved if latest_approved is not None else sub
+        approved_items.append(
+            {
+                "number": exp.number,
+                "title": exp.title,
+                "aim": exp.aim,
+                "description": exp.description,
+                "algorithm": exp.algorithm,
+                "code": source.code,
+                "output": source.output,
+                "stderr": source.stderr,
+                "result": source.result,
+                "experiment_date": exp.experiment_date,
+            }
+        )
     pdf_bytes = build_record_pdf(
         student_name=student.name,
         reg_no=student.reg_no,

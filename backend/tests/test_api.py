@@ -291,6 +291,86 @@ def test_student_isolation_and_full_submission_flow(client: TestClient):
     assert s1_list[0]["my_status"] == "approved"
     assert s1_list[0]["my_faculty_comment"] == "Approved."
 
+    # 5. Version history preserves both attempts and their respective reviews
+    v_sub = client.get(f"/submissions/{sub['id']}/versions", headers=stu1)
+    assert v_sub.status_code == 200
+    versions = v_sub.json()
+    assert len(versions) == 2
+    # Returned newest first
+    v2, v1 = versions[0], versions[1]
+    assert v1["version_number"] == 1
+    assert "FIRST_ATTEMPT" in v1["code"]
+    assert "FIRST_ATTEMPT" in v1["output"]
+    assert v1["result"] == "First result."
+    assert v1["status"] == "changes_requested"
+    assert v1["faculty_comment"] == "Print the final value clearly."
+    assert v1["reviewed_at"] is not None
+
+    assert v2["version_number"] == 2
+    assert "SECOND_ATTEMPT=85.6" in v2["code"]
+    assert "SECOND_ATTEMPT=85.6" in v2["output"]
+    assert v2["result"] == "Updated result."
+    assert v2["status"] == "approved"
+    assert v2["faculty_comment"] == "Approved."
+    assert v2["reviewed_at"] is not None
+
+    # Student 2 cannot view Student 1's submission versions
+    assert client.get(f"/submissions/{sub['id']}/versions", headers=stu2).status_code == 403
+    assert client.get(f"/experiments/{exp_id}/versions", headers=stu2).json() == []
+
+    # Faculty sees all versions via both endpoints
+    assert len(client.get(f"/submissions/{sub['id']}/versions", headers=fac).json()) == 2
+    assert len(client.get(f"/experiments/{exp_id}/versions", headers=fac).json()) == 2
+
+    # Record PDF uses the latest approved version (v2, not v1)
+    client.patch(f"/experiments/{exp_id}", headers=fac, json={"experiment_date": "2026-07-02"})
+    pdf_resp = client.get("/record/pdf", headers=stu1)
+    assert pdf_resp.status_code == 200
+    import pypdfium2 as pdfium
+
+    pdf_doc = pdfium.PdfDocument(pdf_resp.content)
+    exp_pdf_text = "\n".join(pdf_doc[i].get_textpage().get_text_range() for i in range(3, len(pdf_doc)))
+    pdf_doc.close()
+    assert "SECOND_ATTEMPT=85.6" in exp_pdf_text
+    assert "FIRST_ATTEMPT" not in exp_pdf_text
+
+
+def test_migration_backfills_existing_submissions(tmp_path):
+    """Existing submissions created before version history get backfilled as version 1."""
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    legacy_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    LegacySession = sessionmaker(autocommit=False, autoflush=False, bind=legacy_engine)
+    Base.metadata.create_all(bind=legacy_engine)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("INSERT INTO users (id, name, reg_no, password_hash, role) VALUES (1, 'Fac', 'FAC001', 'h', 'faculty')")
+        conn.execute("INSERT INTO users (id, name, reg_no, password_hash, role) VALUES (2, 'Stu', '24091A0501', 'h', 'student')")
+        conn.execute(
+            "INSERT INTO experiments (id, number, title, aim, description, algorithm, experiment_date, created_by, created_at) "
+            "VALUES (1, 1, 'Exp One', 'aim', 'desc', 'alg', '2026-07-02', 1, '2026-07-01 00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO submissions (id, experiment_id, student_id, code, output, stderr, exit_code, result, status, faculty_comment, submitted_at, reviewed_by, reviewed_at) "
+            "VALUES (1, 1, 2, 'print(42)', '42\n', '', 0, 'Got 42', 'approved', 'Nice', '2026-07-02 10:00:00', 1, '2026-07-03 10:00:00')"
+        )
+        conn.commit()
+
+    orig_engine = main.engine
+    main.engine = legacy_engine
+    try:
+        main._migrate_db()
+        main._migrate_db()  # Idempotent: must not duplicate version 1
+    finally:
+        main.engine = orig_engine
+        legacy_engine.dispose()
+
+    with sqlite3.connect(str(db_file)) as conn:
+        rows = conn.execute(
+            "SELECT submission_id, version_number, code, output, result, status, faculty_comment FROM submission_versions"
+        ).fetchall()
+    assert rows == [(1, 1, "print(42)", "42\n", "Got 42", "approved", "Nice")]
+
 
 # --- Record PDF Blocking ---
 

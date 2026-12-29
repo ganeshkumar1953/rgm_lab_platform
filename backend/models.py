@@ -78,3 +78,36 @@ class Submission(Base):
     submitted_at = Column(DateTime, nullable=False, default=utc_now)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
+
+
+class SubmissionVersion(Base):
+    """Immutable snapshot of each submission attempt and its review outcome."""
+
+    __tablename__ = "submission_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('submitted', 'approved', 'changes_requested')",
+            name="ck_submission_versions_status",
+        ),
+        UniqueConstraint(
+            "submission_id",
+            "version_number",
+            name="uq_submission_version_num",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    submission_id = Column(Integer, ForeignKey("submissions.id"), nullable=False, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    version_number = Column(Integer, nullable=False)
+    code = Column(Text, nullable=False)
+    output = Column(Text, nullable=False, default="")
+    stderr = Column(Text, nullable=False, default="")
+    exit_code = Column(Integer, nullable=False, default=0)
+    result = Column(Text, nullable=False)
+    status = Column(String, nullable=False, default="submitted")
+    faculty_comment = Column(Text, nullable=False, default="")
+    submitted_at = Column(DateTime, nullable=False, default=utc_now)
+    reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)

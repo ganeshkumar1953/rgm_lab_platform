@@ -89,6 +89,29 @@ class FacultySubmissionOut(SubmissionOut):
     student_reg_no: str
 
 
+class SubmissionVersionOut(BaseModel):
+    """One saved version of a student submission and its review state."""
+
+    id: int
+    submission_id: int
+    experiment_id: int
+    experiment_number: int
+    experiment_title: str
+    student_id: int
+    student_name: str
+    student_reg_no: str
+    version_number: int
+    code: str
+    output: str
+    stderr: str
+    exit_code: int
+    result: str
+    status: Literal["submitted", "approved", "changes_requested"]
+    faculty_comment: str
+    submitted_at: datetime
+    reviewed_at: Optional[datetime] = None
+
+
 class ExperimentSummaryOut(BaseModel):
     """Experiment summary for list view."""
 

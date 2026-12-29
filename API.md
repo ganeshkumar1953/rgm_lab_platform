@@ -234,6 +234,7 @@ Common status codes:
 
 ### `PATCH /submissions/{submission_id}/review`
 - **Role:** `faculty` only
+- **Notes:** Saves the review status and comment on both the active submission and its latest saved version.
 - **Request:**
   ```json
   {
@@ -244,6 +245,42 @@ Common status codes:
   - `status` must be `"approved"` or `"changes_requested"`.
 - **Response (`200 OK`):** Updated submission object (same shape as `POST /experiments/{experiment_id}/submit`).
 - **Errors:** `404 Not Found` if submission does not exist; `403 Forbidden` for students.
+
+### `GET /experiments/{experiment_id}/versions`
+- **Role:** Any authenticated user (`student` sees own versions only; `faculty` sees all students' versions)
+- **Request:** None
+- **Response (`200 OK`):** Array of submission versions ordered by `student_id ASC, version_number DESC`:
+  ```json
+  [
+    {
+      "id": 2,
+      "submission_id": 1,
+      "experiment_id": 1,
+      "experiment_number": 1,
+      "experiment_title": "Simple Linear Regression (Standard Library)",
+      "student_id": 2,
+      "student_name": "Arun Kumar",
+      "student_reg_no": "24091A0579",
+      "version_number": 2,
+      "code": "print('v2')",
+      "output": "v2\n",
+      "stderr": "",
+      "exit_code": 0,
+      "result": "Updated result.",
+      "status": "approved",
+      "faculty_comment": "Good work!",
+      "submitted_at": "2026-12-29T09:15:00",
+      "reviewed_at": "2026-12-29T09:30:00"
+    }
+  ]
+  ```
+- **Errors:** `404 Not Found` if experiment does not exist.
+
+### `GET /submissions/{submission_id}/versions`
+- **Role:** Any authenticated user (`student`: own submission only; `faculty`: any submission)
+- **Request:** None
+- **Response (`200 OK`):** Array of `SubmissionVersionOut` objects for that submission, ordered newest first (`version_number DESC`).
+- **Errors:** `403 Forbidden` if a student requests another student's submission; `404 Not Found` if submission does not exist.
 
 ---
 
