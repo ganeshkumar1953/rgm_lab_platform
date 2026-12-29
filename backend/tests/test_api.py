@@ -1741,3 +1741,190 @@ def test_roster_xlsx_preview_and_import_with_row_batches(client: TestClient):
     assert enr_b == ["24091A0596"]
     assert client.post("/login", json={"reg_no": "24091A0595", "password": "xlsxpass1"}).status_code == 200
     assert client.post("/login", json={"reg_no": "24091A0596", "password": "student123"}).status_code == 200
+
+
+# --- Backend Milestone 2E Tests: Faculty Allocation PDF Import ---
+
+
+def _build_text_pdf(lines: list[str]) -> bytes:
+    """Create a simple selectable-text PDF in memory using ReportLab."""
+    import io
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf)
+    if not lines:
+        c.showPage()
+    y = 800
+    for line in lines:
+        c.drawString(50, y, line)
+        y -= 20
+        if y < 50:
+            c.showPage()
+            y = 800
+    c.save()
+    return buf.getvalue()
+
+
+def test_allocation_pdf_unauthorized_and_validation(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={"code": "CS301", "name": "ML Lab", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    batch = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-A", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    pdf_bytes = _build_text_pdf(["Faculty: FAC001", "24091A0501"])
+    form_data = {"lab_id": str(lab["id"]), "batch_id": str(batch["id"])}
+
+    # Unauthenticated blocked
+    assert client.post("/admin/allocations/pdf/preview", data=form_data, files={"file": ("a.pdf", pdf_bytes, "application/pdf")}).status_code in (401, 403)
+    assert client.post("/admin/allocations/pdf/apply", json={"lab_id": lab["id"], "batch_id": batch["id"], "confirm": True, "mappings": []}).status_code in (401, 403)
+
+    # Non-admin blocked
+    for headers in (stu, fac):
+        assert client.post("/admin/allocations/pdf/preview", headers=headers, data=form_data, files={"file": ("a.pdf", pdf_bytes, "application/pdf")}).status_code == 403
+        assert client.post("/admin/allocations/pdf/apply", headers=headers, json={"lab_id": lab["id"], "batch_id": batch["id"], "confirm": True, "mappings": []}).status_code == 403
+
+    # File validation errors
+    assert client.post("/admin/allocations/pdf/preview", headers=adm, data=form_data, files={"file": ("a.txt", b"hello", "text/plain")}).status_code == 400
+    assert client.post("/admin/allocations/pdf/preview", headers=adm, data=form_data, files={"file": ("a.pdf", b"", "application/pdf")}).status_code == 400
+    assert client.post("/admin/allocations/pdf/preview", headers=adm, data=form_data, files={"file": ("a.pdf", b"not-a-pdf", "application/pdf")}).status_code == 400
+
+    # Missing lab/batch -> 404
+    assert client.post("/admin/allocations/pdf/preview", headers=adm, data={"lab_id": "99999", "batch_id": str(batch["id"])}, files={"file": ("a.pdf", pdf_bytes, "application/pdf")}).status_code == 404
+    assert client.post("/admin/allocations/pdf/preview", headers=adm, data={"lab_id": str(lab["id"]), "batch_id": "99999"}, files={"file": ("a.pdf", pdf_bytes, "application/pdf")}).status_code == 404
+
+    # Explicit confirmation required on apply
+    unconfirmed = client.post(
+        "/admin/allocations/pdf/apply",
+        headers=adm,
+        json={"lab_id": lab["id"], "batch_id": batch["id"], "confirm": False, "mappings": []},
+    )
+    assert unconfirmed.status_code == 400
+    assert "confirm" in unconfirmed.json()["detail"].lower()
+
+    # Blank/scanned PDF returns warning
+    blank_pdf = _build_text_pdf([])
+    blank_prev = client.post(
+        "/admin/allocations/pdf/preview",
+        headers=adm,
+        data=form_data,
+        files={"file": ("scanned.pdf", blank_pdf, "application/pdf")},
+    )
+    assert blank_prev.status_code == 200
+    assert blank_prev.json()["extracted_text_length"] == 0
+    assert len(blank_prev.json()["warnings"]) == 1
+    assert "ocr" in blank_prev.json()["warnings"][0].lower()
+
+
+def test_allocation_pdf_preview_matching_and_apply(client: TestClient):
+    session = client.test_session_local()
+    try:
+        session.add(
+            User(
+                name="Dr. Second Faculty",
+                reg_no="FAC002",
+                password_hash=hash_password("faculty123"),
+                role="faculty",
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={"code": "CS301", "name": "ML Lab", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    batch = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-A", "branch": "CSE", "year": "III", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+
+    pdf_bytes = _build_text_pdf(
+        [
+            "Faculty: FAC001",
+            "24091A0501",               # valid (FAC001)
+            "24091A0501",               # duplicate in PDF
+            "24091A0502  FAC002",       # valid (FAC002 inline)
+            "24091A0502  FAC001",       # ambiguous (mapped to different faculty)
+            "24091A9999  FAC001",       # unmatched student
+            "Faculty: UNKNOWN99",
+            "24091A0501",               # unmatched faculty
+        ]
+    )
+
+    prev = client.post(
+        "/admin/allocations/pdf/preview",
+        headers=adm,
+        data={"lab_id": str(lab["id"]), "batch_id": str(batch["id"])},
+        files={"file": ("alloc.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert prev.status_code == 200, prev.text
+    p = prev.json()
+    assert p["pages_scanned"] == 1
+    assert p["total_records"] == 6
+    assert p["valid_count"] == 2
+    assert p["duplicate_count"] == 1
+    assert p["ambiguous_count"] == 1
+    assert p["unmatched_count"] == 2
+
+    # Preview must NOT modify DB
+    assert client.get("/admin/assignments", headers=adm).json() == []
+    assert client.get("/admin/enrollments", headers=adm).json() == []
+
+    # Apply confirmed valid mappings plus one invalid user ID
+    valid_mappings = [
+        {"student_id": r["student_id"], "faculty_id": r["faculty_id"]}
+        for r in p["records"]
+        if r["status"] == "valid"
+    ]
+    valid_mappings.append({"student_id": 99999, "faculty_id": 99999})
+
+    applied = client.post(
+        "/admin/allocations/pdf/apply",
+        headers=adm,
+        json={"lab_id": lab["id"], "batch_id": batch["id"], "confirm": True, "mappings": valid_mappings},
+    )
+    assert applied.status_code == 200, applied.text
+    res = applied.json()
+    assert res["assignments_created"] == 2
+    assert res["assignments_skipped"] == 0
+    assert res["enrollments_created"] == 2
+    assert res["enrollments_skipped"] == 0
+    assert res["failed_count"] == 1
+
+    # Re-applying the same valid mappings preserves existing records without duplicates
+    only_valid = [m for m in valid_mappings if m["student_id"] != 99999]
+    reapplied = client.post(
+        "/admin/allocations/pdf/apply",
+        headers=adm,
+        json={"lab_id": lab["id"], "batch_id": batch["id"], "confirm": True, "mappings": only_valid},
+    )
+    assert reapplied.status_code == 200
+    r2 = reapplied.json()
+    assert r2["assignments_created"] == 0
+    assert r2["assignments_skipped"] == 2
+    assert r2["enrollments_created"] == 0
+    assert r2["enrollments_skipped"] == 2
+
+    # Previewing the same PDF again now reports the 2 previously valid rows as duplicates
+    prev2 = client.post(
+        "/admin/allocations/pdf/preview",
+        headers=adm,
+        data={"lab_id": str(lab["id"]), "batch_id": str(batch["id"])},
+        files={"file": ("alloc.pdf", pdf_bytes, "application/pdf")},
+    ).json()
+    assert prev2["valid_count"] == 0
+    assert prev2["duplicate_count"] == 3

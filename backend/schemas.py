@@ -345,3 +345,77 @@ class RosterImportResponse(BaseModel):
     created_users_count: int
     enrolled_count: int
     records: list[RosterImportRecordOut]
+
+
+class AllocationPdfRecordOut(BaseModel):
+    """Single extracted student-to-faculty mapping from an allocation PDF."""
+
+    row_number: int
+    page_number: int
+    raw_line: str
+    student_reg_no: str
+    student_id: Optional[int] = None
+    student_name: Optional[str] = None
+    faculty_ref: str
+    faculty_id: Optional[int] = None
+    faculty_reg_no: Optional[str] = None
+    faculty_name: Optional[str] = None
+    status: Literal["valid", "unmatched", "duplicate", "ambiguous"]
+    reason: str
+
+
+class AllocationPdfPreviewResponse(BaseModel):
+    """Dry-run preview response for POST /admin/allocations/pdf/preview."""
+
+    filename: str
+    lab_id: int
+    lab_code: str
+    batch_id: int
+    batch_name: str
+    pages_scanned: int
+    extracted_text_length: int
+    total_records: int
+    valid_count: int
+    unmatched_count: int
+    duplicate_count: int
+    ambiguous_count: int
+    warnings: list[str]
+    records: list[AllocationPdfRecordOut]
+
+
+class AllocationMappingItem(BaseModel):
+    """Confirmed (student_id, faculty_id) mapping item for apply."""
+
+    student_id: int = Field(..., ge=1)
+    faculty_id: int = Field(..., ge=1)
+
+
+class AllocationPdfApplyRequest(BaseModel):
+    """Explicit admin confirmation payload for POST /admin/allocations/pdf/apply."""
+
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+    confirm: bool
+    mappings: list[AllocationMappingItem] = Field(..., max_length=5_000)
+
+
+class AllocationPdfApplyRecordOut(BaseModel):
+    """Outcome for one confirmed mapping item."""
+
+    student_id: int
+    faculty_id: int
+    status: Literal["applied", "skipped", "failed"]
+    reason: str
+
+
+class AllocationPdfApplyResponse(BaseModel):
+    """Summary returned by POST /admin/allocations/pdf/apply."""
+
+    lab_id: int
+    batch_id: int
+    assignments_created: int
+    assignments_skipped: int
+    enrollments_created: int
+    enrollments_skipped: int
+    failed_count: int
+    records: list[AllocationPdfApplyRecordOut]

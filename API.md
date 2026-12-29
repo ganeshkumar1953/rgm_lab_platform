@@ -418,6 +418,28 @@ Response (`RosterImportResponse`):
 ```
 - **Errors:** `400 Bad Request` for unsupported file type, empty/corrupt file, missing required columns, oversized file, >5,000 rows, or inactive default `batch_id`; `404 Not Found` if default `batch_id` does not exist; `403 Forbidden` for non-admin users.
 
+### Faculty Allocation PDF Import (Admin)
+
+Two-step workflow requiring explicit Admin confirmation before modifying assignments or enrollments. Uses `pypdfium2` for selectable text extraction (scanned/image-only PDFs return a warning and require OCR).
+
+- `POST /admin/allocations/pdf/preview` (`200 OK`): `multipart/form-data` with `file` (`.pdf`, max `10 MB`), `lab_id`, and `batch_id`. Extracts student registration numbers and faculty references (inline `reg_no`/name or section headers like `Faculty: FAC001`) and matches them against existing `student` and `faculty` accounts without modifying the database.
+  - Classifies each record as: `valid`, `unmatched`, `duplicate`, or `ambiguous`.
+  - Returns `AllocationPdfPreviewResponse` with `pages_scanned`, `extracted_text_length`, counts, `warnings`, and per-record `records`.
+- `POST /admin/allocations/pdf/apply` (`200 OK`): JSON body:
+  ```json
+  {
+    "lab_id": 1,
+    "batch_id": 1,
+    "confirm": true,
+    "mappings": [
+      { "student_id": 2, "faculty_id": 1 }
+    ]
+  }
+  ```
+  - Rejects `confirm: false` with `400 Bad Request`.
+  - Idempotently creates `faculty_assignments` and `student_enrollments` for confirmed valid pairs while preserving existing active or inactive records.
+  - Returns `AllocationPdfApplyResponse` (`assignments_created`, `assignments_skipped`, `enrollments_created`, `enrollments_skipped`, `failed_count`, `records`).
+
 ---
 
 ## Scoping Rules & Legacy Experiment Policy

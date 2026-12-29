@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
+from allocation_pdf import apply_allocation_mappings, preview_allocation_pdf
 from auth import (
     create_access_token,
     get_current_user,
@@ -39,6 +40,9 @@ from runner import (
     run_python_code,
 )
 from schemas import (
+    AllocationPdfApplyRequest,
+    AllocationPdfApplyResponse,
+    AllocationPdfPreviewResponse,
     BatchCreate,
     BatchOut,
     BatchUpdate,
@@ -1998,3 +2002,67 @@ async def admin_import_roster(
 ):
     """Import valid students from a CSV/XLSX roster and optionally enroll them in batches."""
     return await _handle_roster_upload(file, batch_id, db, commit=True)
+
+
+# --- Admin Faculty Allocation PDF Import (Milestone 2E) ---
+
+
+@app.post("/admin/allocations/pdf/preview", response_model=AllocationPdfPreviewResponse)
+async def admin_preview_allocation_pdf(
+    file: UploadFile = File(...),
+    lab_id: int = Form(..., ge=1),
+    batch_id: int = Form(..., ge=1),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Extract and preview student-to-faculty mappings from a PDF without modifying the DB."""
+    content = await file.read()
+    try:
+        return preview_allocation_pdf(
+            db=db,
+            filename=file.filename or "",
+            content=content,
+            lab_id=lab_id,
+            batch_id=batch_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@app.post("/admin/allocations/pdf/apply", response_model=AllocationPdfApplyResponse)
+def admin_apply_allocation_pdf(
+    payload: AllocationPdfApplyRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Apply confirmed student-to-faculty mappings using existing assignment/enrollment models."""
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit admin confirmation (confirm=true) is required before applying mappings.",
+        )
+    try:
+        return apply_allocation_mappings(
+            db=db,
+            lab_id=payload.lab_id,
+            batch_id=payload.batch_id,
+            mappings=[(m.student_id, m.faculty_id) for m in payload.mappings],
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
