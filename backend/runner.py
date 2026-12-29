@@ -1,13 +1,16 @@
-"""Docker-sandboxed Python code runner.
+"""Docker-sandboxed Python code runner with ML libraries.
 
 Security limits per run:
+- Image: local rgm-lab-python:3.13 (built from python:3.13-slim)
 - No network access (--network none)
-- 256 MB memory limit (no extra swap)
+- 512 MB memory limit (no extra swap)
 - 1 CPU core
 - Process limit (--pids-limit 64)
-- 5-second wall-clock timeout
+- 15-second wall-clock timeout
 - Non-root user (nobody:nogroup / 65534:65534)
 - Read-only root filesystem, only the temp folder mounted read-only at /code
+- Small writable noexec tmpfs at /tmp for headless matplotlib cache/temp files
+- Single-threaded BLAS/OpenMP to stay safely under --pids-limit
 - Container always removed after each run (including on timeout)
 - Never falls back to executing code on the host
 - At most 3 concurrent runs; extra requests wait on a semaphore
@@ -19,10 +22,10 @@ import threading
 import uuid
 from pathlib import Path
 
-DOCKER_IMAGE = "python:3.13-slim"
-RUN_TIMEOUT_SECONDS = 5
+DOCKER_IMAGE = "rgm-lab-python:3.13"
+RUN_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_RUNS = 3
-MEMORY_LIMIT = "256m"
+MEMORY_LIMIT = "512m"
 CPU_LIMIT = "1"
 PIDS_LIMIT = "64"
 NON_ROOT_USER = "65534:65534"  # nobody:nogroup
@@ -84,6 +87,8 @@ def run_python_code(code: str) -> dict:
                 "--user",
                 NON_ROOT_USER,
                 "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=64m",
                 "--cap-drop",
                 "ALL",
                 "--security-opt",
@@ -94,6 +99,18 @@ def run_python_code(code: str) -> dict:
                 "/code",
                 "-e",
                 "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "MPLBACKEND=Agg",
+                "-e",
+                "MPLCONFIGDIR=/tmp/matplotlib",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "OPENBLAS_NUM_THREADS=1",
+                "-e",
+                "OMP_NUM_THREADS=1",
+                "-e",
+                "MKL_NUM_THREADS=1",
                 DOCKER_IMAGE,
                 "python",
                 "-u",

@@ -344,7 +344,7 @@ def test_record_pdf_blocking_and_success(client: TestClient):
 def test_sandbox_timeout_and_no_network(client: TestClient):
     stu = _auth_header(client, "24091A0501", "student123")
 
-    # Infinite loop must time out at 5s and clean up its container
+    # Infinite loop must time out at 15s and clean up its container
     r_timeout = client.post(
         "/run",
         headers=stu,
@@ -353,7 +353,7 @@ def test_sandbox_timeout_and_no_network(client: TestClient):
     assert r_timeout.status_code == 200
     data = r_timeout.json()
     assert data["exit_code"] == 124
-    assert "timed out" in data["stderr"].lower()
+    assert "timed out after 15 seconds" in data["stderr"].lower()
 
     leftover = subprocess.check_output(
         ["docker", "ps", "-a", "--filter", "name=lab-run-", "--format", "{{.Names}}"],
@@ -380,6 +380,44 @@ def test_sandbox_timeout_and_no_network(client: TestClient):
     out = r_net.json()["stdout"]
     assert "HTTP_BLOCKED:" in out and "HTTP_OK" not in out, out
     assert "TCP_BLOCKED:" in out and "TCP_OK" not in out, out
+
+
+def test_sandbox_ml_libraries_and_model_fit(client: TestClient):
+    stu = _auth_header(client, "24091A0501", "student123")
+    ml_code = (
+        "import os\n"
+        "import numpy as np\n"
+        "import pandas as pd\n"
+        "import matplotlib\n"
+        "import matplotlib.pyplot as plt\n"
+        "import seaborn as sns\n"
+        "from scipy import stats\n"
+        "from sklearn.linear_model import LinearRegression\n"
+        "print('UID=' + str(os.getuid()))\n"
+        "print('BACKEND=' + matplotlib.get_backend())\n"
+        "df = pd.DataFrame({'x': [1, 2, 3, 4, 5], 'y': [2, 4, 6, 8, 10]})\n"
+        "model = LinearRegression().fit(df[['x']], df['y'])\n"
+        "pred = model.predict(pd.DataFrame({'x': [6]}))[0]\n"
+        "slope = stats.linregress(df['x'], df['y']).slope\n"
+        "fig, ax = plt.subplots()\n"
+        "sns.scatterplot(data=df, x='x', y='y', ax=ax)\n"
+        "plt.close(fig)\n"
+        "print(f'PRED={pred:.1f},SLOPE={slope:.1f}')\n"
+        "try:\n"
+        "    open('/code/ro_test.txt', 'w').write('x')\n"
+        "    print('CODE_WRITABLE')\n"
+        "except OSError:\n"
+        "    print('CODE_READONLY')\n"
+    )
+    resp = client.post("/run", headers=stu, json={"language": "python", "code": ml_code})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["exit_code"] == 0, data["stderr"]
+    out = data["stdout"]
+    assert "UID=65534" in out, out
+    assert "BACKEND=Agg" in out, out
+    assert "PRED=12.0,SLOPE=2.0" in out, out
+    assert "CODE_READONLY" in out and "CODE_WRITABLE" not in out, out
 
 
 # --- Backup helper ---

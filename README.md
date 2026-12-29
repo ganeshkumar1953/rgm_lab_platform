@@ -8,9 +8,17 @@ Currently includes:
 
 ## Important Notes
 
-- **Seed accounts are for local demo only:** default accounts are seeded automatically on startup for testing (`FAC001` / `faculty123` for faculty, and `STU001` or `STU002` / `student123` for students). Do not use these credentials in production.
-- **Code execution is not sandboxed yet:** `POST /run` executes submitted Python code directly in a subprocess with only a 5-second timeout and temporary directory cleanup. Do not expose this app to untrusted users or the public internet until proper sandboxing/isolation is added.
+- **Seed accounts are for local demo only:** the default faculty account (`FAC001` / `faculty123`) is seeded on startup; students are imported via `backend/import_students.py` from `backend/students.csv`. Do not use demo credentials in production.
+- **Docker sandbox:** `POST /run` and `POST /experiments/{id}/submit` execute Python inside the local `rgm-lab-python:3.13` image (`numpy`, `pandas`, `matplotlib` headless via `Agg`, `seaborn`, `scikit-learn`, `scipy`) with no network, non-root user, read-only root/code mount, 512 MB RAM, 1 CPU, 64 PIDs limit, 15-second timeout, and at most 3 concurrent runs.
 - **JWT secret:** set `JWT_SECRET_KEY` in your environment for persistent sessions across restarts. If omitted, a random secret is generated per server start.
+
+## Build the Sandbox Docker Image (required once)
+
+Make sure Docker Desktop is running, then build the ML Python image:
+```powershell
+cd d:\College_Lab_Platform
+docker build -t rgm-lab-python:3.13 backend\sandbox
+```
 
 ## Run Locally (PowerShell)
 
