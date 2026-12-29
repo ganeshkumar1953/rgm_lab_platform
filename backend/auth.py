@@ -1,6 +1,7 @@
 """Password hashing (bcrypt) and JWT authentication helpers."""
 
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -12,8 +13,8 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import User
 
-# Use an environment variable in production; simple fallback for local dev
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production")
+# Use JWT_SECRET_KEY from the environment, or generate a random key for this process
+SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
