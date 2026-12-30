@@ -649,7 +649,7 @@ def login(
     )
     return TokenResponse(
         access_token=token,
-        expires_in=get_access_token_expire_minutes() * 60,
+        expires_in=get_access_token_expire_minutes(user.role) * 60,
         requires_2fa_setup=False,
     )
 

@@ -2791,12 +2791,29 @@ def test_auth_totp_2fa_recovery_codes_and_strict_mode(client: TestClient, monkey
 
 
 def test_auth_logout_password_change_reset_rate_limit_and_security_events(client: TestClient, monkeypatch):
+    from auth import decode_access_token
+
     adm = _auth_header(client, "ADMIN001", "admin123")
 
-    # 1. Short-lived token (default 15m = 900s) & explicit logout revokes token immediately
+    # 1. Role-based default token lifetimes (student 5h, faculty 4h, admin 30m) & logout revocation
     login1 = client.post("/login", json={"identifier": "24091A0501", "password": "student123"})
     assert login1.status_code == 200
-    assert login1.json()["expires_in"] == 900
+    assert login1.json()["expires_in"] == 18000
+    stu_claims = decode_access_token(login1.json()["access_token"])
+    assert stu_claims["exp"] - stu_claims["iat"] == 18000
+
+    fac_login = client.post("/login", json={"identifier": "FAC001", "password": "faculty123"})
+    assert fac_login.status_code == 200
+    assert fac_login.json()["expires_in"] == 14400
+    fac_claims = decode_access_token(fac_login.json()["access_token"])
+    assert fac_claims["exp"] - fac_claims["iat"] == 14400
+
+    adm_login = client.post("/login", json={"identifier": "ADMIN001", "password": "admin123"})
+    assert adm_login.status_code == 200
+    assert adm_login.json()["expires_in"] == 1800
+    adm_claims = decode_access_token(adm_login.json()["access_token"])
+    assert adm_claims["exp"] - adm_claims["iat"] == 1800
+
     h1 = {"Authorization": f"Bearer {login1.json()['access_token']}"}
     assert client.get("/me", headers=h1).status_code == 200
     assert client.post("/auth/logout", headers=h1).status_code == 200

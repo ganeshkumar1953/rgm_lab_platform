@@ -19,20 +19,31 @@ from models import User, utc_now
 # Use JWT_SECRET_KEY from the environment, or generate a random key for this process
 SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
-DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES = 15
+ROLE_ACCESS_TOKEN_EXPIRE_MINUTES: dict[str, int] = {
+    "student": 5 * 60,  # 5 hours (300 minutes)
+    "faculty": 4 * 60,  # 4 hours (240 minutes)
+    "admin": 30,        # 30 minutes
+}
+DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES = 30
 SETUP_2FA_TOKEN_EXPIRE_MINUTES = 10
 
 # Reads the "Authorization: Bearer <token>" header
 bearer_scheme = HTTPBearer()
 
 
-def get_access_token_expire_minutes() -> int:
-    """Return configured short-lived token lifetime in minutes (default 15)."""
-    raw = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", str(DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES)).strip()
+def get_access_token_expire_minutes(role: str = "admin") -> int:
+    """Return configured token lifetime in minutes for the given role."""
+    role_env = f"{role.upper()}_TOKEN_EXPIRE_MINUTES"
+    raw = os.getenv(role_env, "").strip() or os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "").strip()
+    default_minutes = ROLE_ACCESS_TOKEN_EXPIRE_MINUTES.get(
+        role, DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES
+    )
+    if not raw:
+        return default_minutes
     try:
         return max(1, int(raw))
     except ValueError:
-        return DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES
+        return default_minutes
 
 
 def hash_password(password: str) -> str:
@@ -63,7 +74,7 @@ def create_access_token(
         else (
             SETUP_2FA_TOKEN_EXPIRE_MINUTES
             if scope == "2fa_setup"
-            else get_access_token_expire_minutes()
+            else get_access_token_expire_minutes(role)
         )
     )
     now = datetime.now(timezone.utc)
@@ -96,7 +107,9 @@ def revoke_token_jti(db: Session, payload: dict) -> None:
     if isinstance(exp_ts, (int, float)):
         expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).replace(tzinfo=None)
     else:
-        expires_at = utc_now() + timedelta(minutes=get_access_token_expire_minutes())
+        expires_at = utc_now() + timedelta(
+            minutes=get_access_token_expire_minutes(str(payload.get("role", "admin")))
+        )
     db.add(
         RevokedToken(
             jti=str(jti),

@@ -33,7 +33,7 @@ Request size limits:
 
 ### `POST /login`
 - **Role:** Public (no token required)
-- **Notes:** After 5 consecutive wrong passwords for the same `reg_no`, login for that `reg_no` is locked for 5 minutes and returns `429 Too Many Requests`. A successful login resets the failure counter.
+- **Notes:** After 5 consecutive wrong passwords for the same `reg_no`, login for that `reg_no` is locked for 5 minutes and returns `429 Too Many Requests`. A successful login resets the failure counter. Default token lifetimes (`expires_in`) by role: `student` = `5 hours` (`18000s`), `faculty` = `4 hours` (`14400s`), `admin` = `30 minutes` (`1800s`).
 - **Request:**
   ```json
   {
@@ -45,7 +45,9 @@ Request size limits:
   ```json
   {
     "access_token": "<jwt>",
-    "token_type": "bearer"
+    "token_type": "bearer",
+    "expires_in": 18000,
+    "requires_2fa_setup": false
   }
   ```
 - **Errors:**

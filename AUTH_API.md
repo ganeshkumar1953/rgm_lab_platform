@@ -19,7 +19,7 @@ All error responses use FastAPI's JSON format:
    - **When `AUTH_STRICT=true`:**
      - Unactivated accounts (`is_activated: false`) are blocked on `POST /login` with `403 Forbidden` (`Account activation required...`).
      - Faculty and admin accounts with `totp_enabled: false` receive a restricted token (`requires_2fa_setup: true`, `scope: "2fa_setup"`) that can **only** call `POST /auth/2fa/setup` and `POST /auth/2fa/confirm` (all other routes return `403 Forbidden`).
-3. **Short-lived revocable tokens:** Access tokens expire in `15` minutes by default (`ACCESS_TOKEN_EXPIRE_MINUTES`). Tokens are revoked immediately on `POST /auth/logout` (`jti` denylist) and on password change, password reset, or activation (`token_version` bump).
+3. **Role-based revocable tokens:** Default access-token lifetimes are **student `5 hours` (`18,000s`)**, **faculty `4 hours` (`14,400s`)**, and **admin `30 minutes` (`1,800s`)** (overridable via `STUDENT_TOKEN_EXPIRE_MINUTES`, `FACULTY_TOKEN_EXPIRE_MINUTES`, `ADMIN_TOKEN_EXPIRE_MINUTES`, or `ACCESS_TOKEN_EXPIRE_MINUTES`). Tokens are revoked immediately on `POST /auth/logout` (`jti` denylist) and on password change, password reset, or activation (`token_version` bump).
 4. **Password policy** (enforced on activation, password change, and password reset):
    - Minimum `10` characters, maximum `128` characters.
    - Must not contain the user's `reg_no` / faculty ID (or email username).
@@ -52,10 +52,11 @@ All error responses use FastAPI's JSON format:
   {
     "access_token": "<jwt>",
     "token_type": "bearer",
-    "expires_in": 900,
+    "expires_in": 18000,
     "requires_2fa_setup": false
   }
   ```
+  - Default `expires_in` by role: `student` = `18000` (5 hours), `faculty` = `14400` (4 hours), `admin` = `1800` (30 minutes).
   - If `requires_2fa_setup` is `true` (faculty/admin under `AUTH_STRICT=true` with 2FA not yet enabled), redirect the user to the 2FA setup screen and use this token to call `POST /auth/2fa/setup` and `POST /auth/2fa/confirm`, then prompt a fresh login.
 - **Errors:**
   - `401 Unauthorized` — `Invalid registration number or password`
