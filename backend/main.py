@@ -13,7 +13,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from allocation_pdf import apply_allocation_mappings, preview_allocation_pdf
@@ -113,6 +113,11 @@ from runner import (
     run_python_code,
 )
 from schemas import (
+    AdminAssignmentImportOut,
+    AdminActivityItemOut,
+    AdminProgressRowOut,
+    AdminSubstituteCreate,
+    AdminUserCreate,
     AllocationPdfApplyRequest,
     AllocationPdfApplyResponse,
     AllocationPdfPreviewResponse,
@@ -4408,3 +4413,323 @@ def faculty_create_reschedule(
     db.commit()
     db.refresh(row)
     return row
+
+
+# --- Slice 5: Admin User Create, Substitutes, Assignment Import, Progress & Activity Log ---
+
+
+@app.post("/admin/users", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+def admin_create_user(
+    payload: AdminUserCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create an individual student or faculty user (admin only)."""
+    import secrets
+
+    reg_no = payload.reg_no.strip().upper()
+    if db.query(User).filter(func.lower(User.reg_no) == reg_no.lower()).first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"User '{reg_no}' already exists",
+        )
+    email = payload.email.strip().lower() if payload.email else None
+    if email and db.query(User).filter(func.lower(User.email) == email).first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Email '{email}' is already in use",
+        )
+    phone = normalize_phone(payload.phone) if payload.phone else None
+    raw_pw = payload.initial_password or secrets.token_urlsafe(16)
+    user = User(
+        name=payload.name.strip(),
+        reg_no=reg_no,
+        role=payload.role,
+        email=email,
+        phone=phone,
+        password_hash=hash_password(raw_pw),
+        is_activated=payload.role == "faculty" or bool(payload.initial_password),
+        must_change_password=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.delete("/admin/timetable/{slot_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_timetable_slot(
+    slot_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete a timetable slot (admin only)."""
+    slot = db.query(TimetableSlot).filter(TimetableSlot.id == slot_id).first()
+    if slot is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timetable slot not found")
+    db.delete(slot)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.delete("/admin/holidays/{holiday_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_holiday(
+    holiday_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete a holiday date (admin only)."""
+    row = db.query(Holiday).filter(Holiday.id == holiday_id).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Holiday not found")
+    db.delete(row)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.get("/admin/substitutes", response_model=list[SessionOverrideOut])
+def admin_list_substitutes(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List substitute faculty session overrides (admin only)."""
+    return (
+        db.query(SessionOverride)
+        .filter(SessionOverride.substitute_faculty_id.is_not(None))
+        .order_by(SessionOverride.override_date.desc(), SessionOverride.start_time.asc())
+        .all()
+    )
+
+
+@app.post("/admin/substitutes", response_model=SessionOverrideOut, status_code=status.HTTP_201_CREATED)
+def admin_create_substitute(
+    payload: AdminSubstituteCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign a substitute faculty member for a specific lab/batch/date/time (admin only)."""
+    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
+    fac = db.query(User).filter(User.id == payload.substitute_faculty_id, User.role == "faculty").first()
+    if fac is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Substitute faculty not found")
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end_time must be after start_time")
+    row = SessionOverride(
+        lab_id=payload.lab_id,
+        batch_id=payload.batch_id,
+        override_date=payload.override_date,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        override_type="rescheduled",
+        substitute_faculty_id=fac.id,
+        note=payload.note.strip() or f"Substitute: {fac.name}",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@app.delete("/admin/substitutes/{override_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_substitute(
+    override_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete a substitute session override (admin only)."""
+    row = db.query(SessionOverride).filter(SessionOverride.id == override_id).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Substitute override not found")
+    db.delete(row)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.post("/admin/assignments/import", response_model=AdminAssignmentImportOut)
+async def admin_import_assignments_file(
+    file: UploadFile = File(...),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Import faculty-lab-batch assignments from CSV or XLSX (columns: faculty_reg_no/faculty_email, lab_code, batch_name)."""
+    import csv
+    import io
+    from openpyxl import load_workbook
+
+    filename = (file.filename or "").lower()
+    raw = await file.read(2 * 1024 * 1024 + 1)
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File exceeds 2 MB limit.")
+
+    rows_dict: list[dict[str, str]] = []
+    if filename.endswith(".csv"):
+        text_data = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text_data))
+        for r in reader:
+            rows_dict.append({(k or "").strip().lower(): (v or "").strip() for k, v in r.items()})
+    elif filename.endswith(".xlsx"):
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.active
+        all_rows = list(ws.iter_rows(values_only=True))
+        if not all_rows:
+            return AdminAssignmentImportOut(created=0, skipped=0, failed=0, errors=[])
+        headers = [str(h or "").strip().lower() for h in all_rows[0]]
+        for vals in all_rows[1:]:
+            rows_dict.append({headers[i]: str(vals[i] or "").strip() for i in range(min(len(headers), len(vals)))})
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Upload a .csv or .xlsx file.")
+
+    created = skipped = failed = 0
+    errors: list[str] = []
+    for idx, row in enumerate(rows_dict, start=2):
+        fac_ident = row.get("faculty_email") or row.get("faculty_reg_no") or row.get("faculty") or ""
+        lab_code = (row.get("lab_code") or row.get("lab") or "").upper()
+        batch_name = row.get("batch_name") or row.get("batch") or row.get("section") or ""
+        if not fac_ident or not lab_code or not batch_name:
+            failed += 1
+            errors.append(f"Row {idx}: missing faculty, lab_code, or batch_name")
+            continue
+        fac = (
+            db.query(User)
+            .filter(
+                User.role == "faculty",
+                or_(func.lower(User.email) == fac_ident.lower(), func.lower(User.reg_no) == fac_ident.lower()),
+            )
+            .first()
+        )
+        lab = db.query(Lab).filter(func.upper(Lab.code) == lab_code).first()
+        batch = db.query(Batch).filter(func.lower(Batch.name) == batch_name.lower()).first()
+        if fac is None or lab is None or batch is None:
+            failed += 1
+            errors.append(f"Row {idx}: unmatched faculty/lab/batch ({fac_ident}, {lab_code}, {batch_name})")
+            continue
+        exists = (
+            db.query(FacultyAssignment)
+            .filter(
+                FacultyAssignment.faculty_id == fac.id,
+                FacultyAssignment.lab_id == lab.id,
+                FacultyAssignment.batch_id == batch.id,
+            )
+            .first()
+        )
+        if exists is not None:
+            skipped += 1
+            continue
+        db.add(FacultyAssignment(faculty_id=fac.id, lab_id=lab.id, batch_id=batch.id, is_active=True))
+        created += 1
+
+    db.commit()
+    return AdminAssignmentImportOut(created=created, skipped=skipped, failed=failed, errors=errors[:30])
+
+
+@app.get("/admin/progress", response_model=list[AdminProgressRowOut])
+def admin_get_progress(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Return submission and approval progress per assigned (lab, batch) section."""
+    pairs = (
+        db.query(FacultyAssignment.lab_id, FacultyAssignment.batch_id, Lab, Batch)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .join(Batch, FacultyAssignment.batch_id == Batch.id)
+        .filter(FacultyAssignment.is_active.is_(True), Lab.is_active.is_(True), Batch.is_active.is_(True))
+        .distinct()
+        .all()
+    )
+    seen: dict[tuple[int, int], tuple[Lab, Batch]] = {}
+    for l_id, b_id, lab, batch in pairs:
+        seen[(l_id, b_id)] = (lab, batch)
+
+    all_exps = db.query(Experiment).all()
+    all_enrolls = db.query(StudentEnrollment).filter(StudentEnrollment.is_active.is_(True)).all()
+    all_subs = db.query(Submission).all()
+
+    students_by_batch: dict[int, set[int]] = {}
+    for e in all_enrolls:
+        students_by_batch.setdefault(e.batch_id, set()).add(e.student_id)
+
+    results: list[AdminProgressRowOut] = []
+    for (l_id, b_id), (lab, batch) in sorted(seen.items(), key=lambda item: (item[1][0].code, item[1][1].name)):
+        stu_ids = students_by_batch.get(b_id, set())
+        exp_ids = {
+            e.id
+            for e in all_exps
+            if e.lab_id == l_id and (e.batch_id is None or e.batch_id == b_id)
+        }
+        sec_subs = [s for s in all_subs if s.student_id in stu_ids and s.experiment_id in exp_ids]
+        results.append(
+            AdminProgressRowOut(
+                lab_id=l_id,
+                lab_code=lab.code,
+                lab_name=lab.name,
+                batch_id=b_id,
+                batch_name=batch.name,
+                student_count=len(stu_ids),
+                experiment_count=len(exp_ids),
+                submitted_count=len(sec_subs),
+                approved_count=sum(1 for s in sec_subs if s.status == "approved"),
+                changes_requested_count=sum(1 for s in sec_subs if s.status == "changes_requested"),
+            )
+        )
+    return results
+
+
+@app.get("/admin/activity-log", response_model=list[AdminActivityItemOut])
+def admin_get_activity_log(
+    limit: int = Query(default=50, ge=1, le=200),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Return unified recent activity across security events, mark audit logs, and submissions."""
+    items: list[AdminActivityItemOut] = []
+
+    for ev in db.query(SecurityEvent).order_by(SecurityEvent.created_at.desc()).limit(limit).all():
+        items.append(
+            AdminActivityItemOut(
+                source="security",
+                title=ev.event_type,
+                actor=ev.identifier or "system",
+                detail=ev.detail or ("success" if ev.success else "failed"),
+                created_at=ev.created_at,
+            )
+        )
+
+    mark_rows = (
+        db.query(MarkAuditLog, User)
+        .join(User, MarkAuditLog.changed_by == User.id)
+        .order_by(MarkAuditLog.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    for log, actor in mark_rows:
+        items.append(
+            AdminActivityItemOut(
+                source="marks",
+                title="marks_updated",
+                actor=actor.name,
+                detail=f"Submission #{log.submission_id}: {log.old_marks} -> {log.new_marks} ({log.reason})",
+                created_at=log.created_at,
+            )
+        )
+
+    sub_rows = (
+        db.query(Submission, User, Experiment)
+        .join(User, Submission.student_id == User.id)
+        .join(Experiment, Submission.experiment_id == Experiment.id)
+        .order_by(Submission.submitted_at.desc())
+        .limit(limit)
+        .all()
+    )
+    for sub, stu, exp in sub_rows:
+        items.append(
+            AdminActivityItemOut(
+                source="submission",
+                title=f"submission_{sub.status}",
+                actor=f"{stu.reg_no} ({stu.name})",
+                detail=f"Exp {exp.number}: {exp.title}",
+                created_at=sub.submitted_at,
+            )
+        )
+
+    items.sort(key=lambda item: item.created_at, reverse=True)
+    return items[:limit]

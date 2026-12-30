@@ -278,3 +278,123 @@ export async function downloadRecord(token, regNo, labId = null) {
   link.remove();
   URL.revokeObjectURL(url);
 }
+
+// --- Slice 5: Admin API helpers ---
+
+async function apiMultipart(path, token, formData) {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: formData,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map((item) => item.msg || JSON.stringify(item)).join("; ")
+      : data.detail;
+    throw new Error(detail || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+export function fetchAdminUsers(token, role = "") {
+  const q = role ? `?role=${encodeURIComponent(role)}` : "";
+  return apiRequest(`/admin/users${q}`, { token });
+}
+
+export function createAdminUser(token, payload) {
+  return apiRequest("/admin/users", { method: "POST", token, body: payload });
+}
+
+export function updateAdminUserContact(token, userId, payload) {
+  return apiRequest(`/admin/users/${userId}/contact`, { method: "PATCH", token, body: payload });
+}
+
+export function fetchAdminLabs(token) {
+  return apiRequest("/admin/labs", { token });
+}
+
+export function createAdminLab(token, payload) {
+  return apiRequest("/admin/labs", { method: "POST", token, body: payload });
+}
+
+export function fetchAdminBatches(token) {
+  return apiRequest("/admin/batches", { token });
+}
+
+export function createAdminBatch(token, payload) {
+  return apiRequest("/admin/batches", { method: "POST", token, body: payload });
+}
+
+export function fetchAdminAssignments(token) {
+  return apiRequest("/admin/assignments", { token });
+}
+
+export function createAdminAssignment(token, payload) {
+  return apiRequest("/admin/assignments", { method: "POST", token, body: payload });
+}
+
+export function importAdminAssignmentsFile(token, file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  return apiMultipart("/admin/assignments/import", token, fd);
+}
+
+export function importAdminRoster(token, file, batchId = null) {
+  const fd = new FormData();
+  fd.append("file", file);
+  if (batchId) fd.append("batch_id", String(batchId));
+  return apiMultipart("/admin/roster/import", token, fd);
+}
+
+export function fetchAdminTimetable(token) {
+  return apiRequest("/admin/timetable", { token });
+}
+
+export function createAdminTimetableSlot(token, payload) {
+  return apiRequest("/admin/timetable", { method: "POST", token, body: payload });
+}
+
+export function deleteAdminTimetableSlot(token, slotId) {
+  return apiRequest(`/admin/timetable/${slotId}`, { method: "DELETE", token });
+}
+
+export function fetchAdminHolidays(token) {
+  return apiRequest("/admin/holidays", { token });
+}
+
+export function createAdminHoliday(token, payload) {
+  return apiRequest("/admin/holidays", { method: "POST", token, body: payload });
+}
+
+export function deleteAdminHoliday(token, holidayId) {
+  return apiRequest(`/admin/holidays/${holidayId}`, { method: "DELETE", token });
+}
+
+export function fetchAdminSubstitutes(token) {
+  return apiRequest("/admin/substitutes", { token });
+}
+
+export function createAdminSubstitute(token, payload) {
+  return apiRequest("/admin/substitutes", { method: "POST", token, body: payload });
+}
+
+export function deleteAdminSubstitute(token, overrideId) {
+  return apiRequest(`/admin/substitutes/${overrideId}`, { method: "DELETE", token });
+}
+
+export function issueAdminAuthCode(token, regNo, purpose) {
+  return apiRequest("/admin/auth/codes", {
+    method: "POST",
+    token,
+    body: { reg_no: regNo, purpose },
+  });
+}
+
+export function fetchAdminProgress(token) {
+  return apiRequest("/admin/progress", { token });
+}
+
+export function fetchAdminActivityLog(token, limit = 60) {
+  return apiRequest(`/admin/activity-log?limit=${limit}`, { token });
+}

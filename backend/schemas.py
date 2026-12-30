@@ -708,3 +708,60 @@ class SessionOverrideOut(BaseModel):
     substitute_faculty_id: Optional[int] = None
     note: str
     created_at: datetime
+
+
+class AdminUserCreate(BaseModel):
+    """Admin payload to create an individual student or faculty account."""
+
+    reg_no: str = Field(..., min_length=2, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    role: Literal["student", "faculty"]
+    email: Optional[str] = Field(default=None, max_length=160)
+    phone: Optional[str] = Field(default=None, max_length=32)
+    initial_password: Optional[str] = Field(default=None, min_length=10, max_length=128)
+
+
+class AdminSubstituteCreate(BaseModel):
+    """Admin payload to assign a substitute faculty to a session."""
+
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+    substitute_faculty_id: int = Field(..., ge=1)
+    override_date: date
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    note: str = Field("", max_length=200)
+
+
+class AdminAssignmentImportOut(BaseModel):
+    """Summary returned by POST /admin/assignments/import."""
+
+    created: int
+    skipped: int
+    failed: int
+    errors: list[str]
+
+
+class AdminProgressRowOut(BaseModel):
+    """Section/lab progress summary for admin dashboard."""
+
+    lab_id: int
+    lab_code: str
+    lab_name: str
+    batch_id: int
+    batch_name: str
+    student_count: int
+    experiment_count: int
+    submitted_count: int
+    approved_count: int
+    changes_requested_count: int
+
+
+class AdminActivityItemOut(BaseModel):
+    """Unified activity log entry combining security, mark audit, and submission events."""
+
+    source: Literal["security", "marks", "submission"]
+    title: str
+    actor: str
+    detail: str
+    created_at: datetime

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { TOKEN_KEY, fetchCurrentUser, logoutUser } from "./api.js";
+import AdminPage from "./AdminPage.jsx";
 import AuthPage from "./AuthPage.jsx";
 import FacultyPage from "./FacultyPage.jsx";
 import StudentPage from "./StudentPage.jsx";
@@ -47,6 +48,9 @@ export default function App() {
   }
 
   if (user) {
+    if (user.role === "admin") {
+      return <AdminPage user={user} onLogout={handleLogout} />;
+    }
     if (user.role === "faculty") {
       return <FacultyPage user={user} onLogout={handleLogout} />;
     }

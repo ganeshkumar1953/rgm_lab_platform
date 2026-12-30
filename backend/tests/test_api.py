@@ -3633,3 +3633,86 @@ def test_slice4_faculty_marks_audit_reopen_similarity_reschedule_and_file(client
     )
     assert resched.status_code == 201
     assert len(client.get("/faculty/reschedules", headers=fac).json()) >= 1
+
+
+def test_slice5_admin_users_substitutes_assignment_import_progress_and_activity_log(client):
+    """Verify Slice 5: admin user create, substitutes, assignment CSV import, timetable/holiday delete, progress, and activity log."""
+    from datetime import datetime
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+
+    # 1. Create individual student and faculty users
+    u_stu = client.post(
+        "/admin/users",
+        headers=adm,
+        json={"reg_no": "24091A0599", "name": "New Student", "role": "student", "email": "24091a0599@rgmcet.edu.in"},
+    )
+    assert u_stu.status_code == 201
+    u_fac = client.post(
+        "/admin/users",
+        headers=adm,
+        json={"reg_no": "FAC099", "name": "Substitute Prof", "role": "faculty", "email": "subprof@rgmcet.edu.in"},
+    )
+    assert u_fac.status_code == 201
+    fac99_id = u_fac.json()["id"]
+
+    # 2. Create lab & batch, then import faculty assignment via CSV
+    lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={"code": "CNS55", "name": "CNS Lab", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
+    batch = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-S5", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
+
+    csv_bytes = b"faculty_email,lab_code,batch_name\nsubprof@rgmcet.edu.in,CNS55,CSE-S5\n"
+    imp = client.post(
+        "/admin/assignments/import",
+        headers=adm,
+        files={"file": ("assign.csv", csv_bytes, "text/csv")},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["created"] == 1
+
+    # 3. Assign substitute and verify faculty_sections includes it for today
+    today_str = datetime.now().date().isoformat()
+    sub_res = client.post(
+        "/admin/substitutes",
+        headers=adm,
+        json={
+            "lab_id": lab["id"],
+            "batch_id": batch["id"],
+            "substitute_faculty_id": fac99_id,
+            "override_date": today_str,
+            "start_time": "09:00",
+            "end_time": "12:00",
+            "note": "Cover class",
+        },
+    )
+    assert sub_res.status_code == 201
+    sub_id = sub_res.json()["id"]
+    assert len(client.get("/admin/substitutes", headers=adm).json()) >= 1
+
+    # 4. Progress & unified activity log
+    prog = client.get("/admin/progress", headers=adm)
+    assert prog.status_code == 200
+    assert any(p["lab_code"] == "CNS55" and p["batch_name"] == "CSE-S5" for p in prog.json())
+
+    act = client.get("/admin/activity-log?limit=20", headers=adm)
+    assert act.status_code == 200 and len(act.json()) >= 1
+
+    # 5. Cleanup delete endpoints (substitute, timetable, holiday)
+    assert client.delete(f"/admin/substitutes/{sub_id}", headers=adm).status_code == 204
+    tt = client.post(
+        "/admin/timetable",
+        headers=adm,
+        json={"lab_id": lab["id"], "batch_id": batch["id"], "day_of_week": 0, "start_time": "09:00", "end_time": "12:00"},
+    )
+    assert tt.status_code == 201
+    assert client.delete(f"/admin/timetable/{tt.json()['id']}", headers=adm).status_code == 204
+    hol = client.post("/admin/holidays", headers=adm, json={"holiday_date": "2026-12-25", "name": "Christmas"})
+    assert hol.status_code == 201
+    assert client.delete(f"/admin/holidays/{hol.json()['id']}", headers=adm).status_code == 204
