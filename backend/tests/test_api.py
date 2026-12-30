@@ -3011,3 +3011,72 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
     pdf = client.get("/record/pdf", headers=stu)
     assert pdf.status_code == 200, pdf.text
     assert pdf.content.startswith(b"%PDF")
+
+
+def test_import_students_updates_only_names_and_seed_preserves_them(client: TestClient, tmp_path):
+    from import_students import import_students
+    from models import StudentEnrollment, Submission
+
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, info["lab"]["id"], info["batch"]["id"])
+
+    session = client.test_session_local()
+    try:
+        # Insert demo-named 24091A0579 and 24091A0580 with custom password hashes, a submission, and an enrollment
+        s79 = User(
+            name="Arun Kumar",
+            reg_no="24091A0579",
+            password_hash="keep_hash_79",
+            role="student",
+        )
+        s80 = User(
+            name="Meera Devi",
+            reg_no="24091A0580",
+            password_hash="keep_hash_80",
+            role="student",
+        )
+        session.add_all([s79, s80])
+        session.flush()
+        session.add(StudentEnrollment(student_id=s79.id, batch_id=info["batch"]["id"], is_active=True))
+        session.add(
+            Submission(
+                experiment_id=exp_id,
+                student_id=s79.id,
+                code="print(1)",
+                output="1\n",
+                stderr="",
+                exit_code=0,
+                result="ok",
+                status="approved",
+                faculty_comment="good",
+            )
+        )
+        session.commit()
+
+        csv_path = tmp_path / "students.csv"
+        csv_path.write_text(
+            "reg_no,name\n"
+            "24091A0579,MEKALA GANESH KUMAR\n"
+            "24091A0580,MANDLA GANESH KUMAR\n"
+            "24091A0501,Student One\n",
+            encoding="utf-8",
+        )
+
+        created, updated, unchanged = import_students(csv_path=csv_path, db=session)
+        assert (created, updated, unchanged) == (0, 2, 1)
+
+        # seed_users must never restore demo names
+        seed_users(session)
+
+        session.refresh(s79)
+        session.refresh(s80)
+        assert s79.name == "MEKALA GANESH KUMAR"
+        assert s80.name == "MANDLA GANESH KUMAR"
+        assert s79.password_hash == "keep_hash_79"
+        assert s80.password_hash == "keep_hash_80"
+        assert session.query(Submission).filter(Submission.student_id == s79.id).count() == 1
+        assert session.query(StudentEnrollment).filter(StudentEnrollment.student_id == s79.id).count() == 1
+    finally:
+        session.close()

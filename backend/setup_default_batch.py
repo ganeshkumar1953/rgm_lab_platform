@@ -136,6 +136,9 @@ def setup_default_batch(
             if user.role != "student":
                 continue
 
+            if user.name != name:
+                user.name = name
+
             enrollment = (
                 db.query(StudentEnrollment)
                 .filter(
