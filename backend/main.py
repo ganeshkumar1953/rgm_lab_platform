@@ -1,7 +1,8 @@
 """FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
 import asyncio
-from datetime import datetime, time as dt_time
+from datetime import date, datetime, time as dt_time
+import difflib
 import hashlib
 import re
 import threading
@@ -94,6 +95,7 @@ from models import (
     FacultyAssignment,
     Holiday,
     Lab,
+    MarkAuditLog,
     SessionOverride,
     StudentDraft,
     StudentEnrollment,
@@ -130,6 +132,9 @@ from schemas import (
     FacultyAssignmentCreate,
     FacultyAssignmentOut,
     FacultyAssignmentUpdate,
+    FacultyRescheduleCreate,
+    FacultySectionOut,
+    FacultyStudentOut,
     FacultySubmissionOut,
     HolidayCreate,
     HolidayOut,
@@ -138,17 +143,21 @@ from schemas import (
     LabOut,
     LabUpdate,
     LoginRequest,
+    MarkAuditLogOut,
     OpenLabSlotOut,
     QueueStatusOut,
     RosterImportResponse,
     RunCodeRequest,
     RunCodeResponse,
+    SessionOverrideOut,
+    SimilarCodeMatchOut,
     StudentEnrollmentCreate,
     StudentEnrollmentOut,
     StudentEnrollmentUpdate,
     StudentSessionStatusOut,
     SubmissionCreate,
     SubmissionOut,
+    SubmissionReopenRequest,
     SubmissionReviewRequest,
     SubmissionVersionOut,
     TimetableSlotCreate,
@@ -295,6 +304,18 @@ def _migrate_db() -> None:
                 text("ALTER TABLE student_drafts ADD COLUMN last_run_at DATETIME")
             )
 
+        sub_cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(submissions)"))
+        ]
+        if "marks" not in sub_cols:
+            conn.execute(text("ALTER TABLE submissions ADD COLUMN marks INTEGER"))
+
+        ver_cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(submission_versions)"))
+        ]
+        if "marks" not in ver_cols:
+            conn.execute(text("ALTER TABLE submission_versions ADD COLUMN marks INTEGER"))
+
         # Rename legacy demo student IDs to college-style register numbers in place
         for old_reg, new_reg in (("STU001", "24091A0579"), ("STU002", "24091A0580")):
             old_row = conn.execute(
@@ -406,24 +427,25 @@ def _to_submission_out(sub: Submission) -> SubmissionOut:
         result=sub.result,
         status=sub.status,
         faculty_comment=sub.faculty_comment,
+        marks=sub.marks,
         submitted_at=sub.submitted_at,
         reviewed_at=sub.reviewed_at,
     )
 
 
 def _get_faculty_student_ids(db: Session, faculty_id: int) -> set[int]:
-    """Return student IDs actively enrolled in active batches assigned to this faculty."""
+    """Return student IDs actively enrolled in active batches assigned to or substituted by this faculty."""
+    pairs = _get_faculty_lab_batch_pairs(db, faculty_id)
+    if not pairs:
+        return set()
+    batch_ids = {b for _, b in pairs}
     rows = (
         db.query(StudentEnrollment.student_id)
         .join(Batch, StudentEnrollment.batch_id == Batch.id)
-        .join(FacultyAssignment, FacultyAssignment.batch_id == Batch.id)
-        .join(Lab, FacultyAssignment.lab_id == Lab.id)
         .filter(
-            FacultyAssignment.faculty_id == faculty_id,
-            FacultyAssignment.is_active.is_(True),
+            StudentEnrollment.batch_id.in_(batch_ids),
             StudentEnrollment.is_active.is_(True),
             Batch.is_active.is_(True),
-            Lab.is_active.is_(True),
         )
         .distinct()
         .all()
@@ -432,7 +454,7 @@ def _get_faculty_student_ids(db: Session, faculty_id: int) -> set[int]:
 
 
 def _get_faculty_lab_batch_pairs(db: Session, faculty_id: int) -> set[tuple[int, int]]:
-    """Return active (lab_id, batch_id) pairs assigned to this faculty."""
+    """Return active (lab_id, batch_id) pairs assigned to or substituted today by this faculty."""
     rows = (
         db.query(FacultyAssignment.lab_id, FacultyAssignment.batch_id)
         .join(Lab, FacultyAssignment.lab_id == Lab.id)
@@ -446,7 +468,24 @@ def _get_faculty_lab_batch_pairs(db: Session, faculty_id: int) -> set[tuple[int,
         .distinct()
         .all()
     )
-    return {(row[0], row[1]) for row in rows}
+    pairs = {(row[0], row[1]) for row in rows}
+    today = datetime.now().date()
+    sub_rows = (
+        db.query(SessionOverride.lab_id, SessionOverride.batch_id)
+        .join(Lab, SessionOverride.lab_id == Lab.id)
+        .join(Batch, SessionOverride.batch_id == Batch.id)
+        .filter(
+            SessionOverride.substitute_faculty_id == faculty_id,
+            SessionOverride.override_date == today,
+            SessionOverride.override_type != "cancelled",
+            Lab.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .distinct()
+        .all()
+    )
+    pairs.update((row[0], row[1]) for row in sub_rows)
+    return pairs
 
 
 def _get_student_batch_ids(db: Session, student_id: int) -> set[int]:
@@ -2626,6 +2665,43 @@ def list_submissions(
             or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
         )
     ]
+
+    # Group normalized code by experiment_id to detect >= 80% similarity across students
+    def _norm_code(src: str) -> str:
+        lines = [
+            ln.strip()
+            for ln in (src or "").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        return "\n".join(lines)
+
+    by_exp: dict[int, list[tuple[int, str, str, str]]] = {}
+    for sub, _, stu in rows:
+        norm = _norm_code(sub.code)
+        if len(norm) >= 20:
+            by_exp.setdefault(sub.experiment_id, []).append(
+                (sub.student_id, stu.reg_no, stu.name, norm)
+            )
+
+    similar_by_sub_id: dict[int, list[SimilarCodeMatchOut]] = {}
+    for sub, _, _ in rows:
+        norm = _norm_code(sub.code)
+        matches: list[SimilarCodeMatchOut] = []
+        if len(norm) >= 20:
+            for other_sid, other_reg, other_name, other_norm in by_exp.get(sub.experiment_id, []):
+                if other_sid == sub.student_id:
+                    continue
+                ratio = difflib.SequenceMatcher(None, norm, other_norm).ratio()
+                if ratio >= 0.80:
+                    matches.append(
+                        SimilarCodeMatchOut(
+                            student_reg_no=other_reg,
+                            student_name=other_name,
+                            similarity_percent=int(round(ratio * 100)),
+                        )
+                    )
+        similar_by_sub_id[sub.id] = matches
+
     return [
         FacultySubmissionOut(
             id=sub.id,
@@ -2638,12 +2714,14 @@ def list_submissions(
             result=sub.result,
             status=sub.status,
             faculty_comment=sub.faculty_comment,
+            marks=sub.marks,
             submitted_at=sub.submitted_at,
             reviewed_at=sub.reviewed_at,
             experiment_number=exp.number,
             experiment_title=exp.title,
             student_name=stu.name,
             student_reg_no=stu.reg_no,
+            similar_matches=similar_by_sub_id.get(sub.id, []),
         )
         for sub, exp, stu in rows
     ]
@@ -2656,7 +2734,7 @@ def review_submission(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """Approve a submission or request changes with a comment (faculty only)."""
+    """Approve a submission or request changes with comment and optional marks (faculty only)."""
     sub = db.query(Submission).filter(Submission.id == submission_id).first()
     if sub is None:
         raise HTTPException(
@@ -2676,12 +2754,30 @@ def review_submission(
 
     now = utc_now()
     comment = payload.comment.strip()
+    old_marks = sub.marks
+    new_marks = payload.marks if payload.marks is not None else sub.marks
+
     sub.status = payload.status
     sub.faculty_comment = comment
+    sub.marks = new_marks
     sub.reviewed_by = faculty.id
     sub.reviewed_at = now
 
-    # Save the review status and comment against the latest version
+    if payload.marks is not None and payload.marks != old_marks:
+        db.add(
+            MarkAuditLog(
+                submission_id=sub.id,
+                experiment_id=sub.experiment_id,
+                student_id=sub.student_id,
+                changed_by=faculty.id,
+                old_marks=old_marks,
+                new_marks=new_marks,
+                reason=comment or f"Review ({payload.status})",
+                created_at=now,
+            )
+        )
+
+    # Save the review status, comment, and marks against the latest version
     latest_version = (
         db.query(SubmissionVersion)
         .filter(SubmissionVersion.submission_id == sub.id)
@@ -2701,6 +2797,7 @@ def review_submission(
             result=sub.result,
             status=payload.status,
             faculty_comment=comment,
+            marks=new_marks,
             submitted_at=sub.submitted_at,
             reviewed_by=faculty.id,
             reviewed_at=now,
@@ -2709,12 +2806,98 @@ def review_submission(
     else:
         latest_version.status = payload.status
         latest_version.faculty_comment = comment
+        latest_version.marks = new_marks
         latest_version.reviewed_by = faculty.id
         latest_version.reviewed_at = now
 
     db.commit()
     db.refresh(sub)
     return _to_submission_out(sub)
+
+
+@app.post("/submissions/{submission_id}/reopen", response_model=SubmissionOut)
+def reopen_submission(
+    submission_id: int,
+    payload: SubmissionReopenRequest,
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Reopen a locked approved submission so the student can edit and resubmit."""
+    sub = db.query(Submission).filter(Submission.id == submission_id).first()
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Submission not found",
+        )
+    exp = db.query(Experiment).filter(Experiment.id == sub.experiment_id).first()
+    if (
+        sub.student_id not in _get_faculty_student_ids(db, faculty.id)
+        or exp is None
+        or not _can_faculty_access_experiment(db, faculty.id, exp)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only reopen submissions from students in your assigned labs and batches",
+        )
+    now = utc_now()
+    comment = payload.comment.strip() or "Reopened by faculty for revision."
+    sub.status = "changes_requested"
+    sub.faculty_comment = comment
+    sub.reviewed_by = faculty.id
+    sub.reviewed_at = now
+    db.commit()
+    db.refresh(sub)
+    return _to_submission_out(sub)
+
+
+@app.get("/submissions/{submission_id}/mark-logs", response_model=list[MarkAuditLogOut])
+def list_submission_mark_logs(
+    submission_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return mark-change audit history for a submission (faculty or admin)."""
+    if current_user.role not in ("faculty", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Faculty or admin access required",
+        )
+    sub = db.query(Submission).filter(Submission.id == submission_id).first()
+    if sub is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found")
+    if current_user.role == "faculty":
+        exp = db.query(Experiment).filter(Experiment.id == sub.experiment_id).first()
+        if (
+            sub.student_id not in _get_faculty_student_ids(db, current_user.id)
+            or exp is None
+            or not _can_faculty_access_experiment(db, current_user.id, exp)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this submission",
+            )
+    rows = (
+        db.query(MarkAuditLog, User)
+        .join(User, MarkAuditLog.changed_by == User.id)
+        .filter(MarkAuditLog.submission_id == submission_id)
+        .order_by(MarkAuditLog.created_at.desc(), MarkAuditLog.id.desc())
+        .all()
+    )
+    return [
+        MarkAuditLogOut(
+            id=log.id,
+            submission_id=log.submission_id,
+            experiment_id=log.experiment_id,
+            student_id=log.student_id,
+            changed_by=log.changed_by,
+            changed_by_name=actor.name,
+            old_marks=log.old_marks,
+            new_marks=log.new_marks,
+            reason=log.reason,
+            created_at=log.created_at,
+        )
+        for log, actor in rows
+    ]
 
 
 def _to_version_out(ver: SubmissionVersion, exp: Experiment, stu: User) -> SubmissionVersionOut:
@@ -3980,6 +4163,247 @@ def admin_create_holiday(
             detail="Holiday already exists for this date",
         )
     row = Holiday(holiday_date=payload.holiday_date, name=payload.name.strip())
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+# --- Slice 4: Faculty Sections, Students, Rescheduling & File-Based Experiments ---
+
+
+@app.post(
+    "/experiments/from-file",
+    response_model=ExperimentDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_experiment_from_file(
+    number: int = Form(..., ge=1),
+    title: str = Form(..., min_length=1, max_length=200),
+    aim: str = Form(..., min_length=1, max_length=2000),
+    description: str = Form(..., min_length=1, max_length=10000),
+    algorithm: str = Form(..., min_length=1, max_length=20000),
+    experiment_date: Optional[date] = Form(default=None),
+    lab_id: Optional[int] = Form(default=None, ge=1),
+    batch_id: Optional[int] = Form(default=None, ge=1),
+    file: UploadFile = File(...),
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Create an experiment from an uploaded reference file while faculty writes aim, description, and algorithm."""
+    raw = await file.read(1024 * 100 + 1)
+    if len(raw) > 1024 * 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must be 100 KB or smaller.",
+        )
+    if not raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must be UTF-8 text (.txt, .md, .py).",
+        ) from exc
+
+    payload = ExperimentCreate(
+        number=number,
+        title=title,
+        aim=aim,
+        description=description,
+        algorithm=algorithm,
+        experiment_date=experiment_date,
+        lab_id=lab_id,
+        batch_id=batch_id,
+    )
+    return create_experiment(payload=payload, faculty=faculty, db=db)
+
+
+@app.get("/faculty/sections", response_model=list[FacultySectionOut])
+def faculty_list_sections(
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Return the faculty member's assigned lab/batch sections plus active today substitutes."""
+    assigned_rows = (
+        db.query(FacultyAssignment, Lab, Batch)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .join(Batch, FacultyAssignment.batch_id == Batch.id)
+        .filter(
+            FacultyAssignment.faculty_id == faculty.id,
+            FacultyAssignment.is_active.is_(True),
+            Lab.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .order_by(Lab.code.asc(), Batch.name.asc())
+        .all()
+    )
+    items: dict[tuple[int, int], FacultySectionOut] = {}
+    for _, lab, batch in assigned_rows:
+        items[(lab.id, batch.id)] = FacultySectionOut(
+            lab_id=lab.id,
+            lab_code=lab.code,
+            lab_name=lab.name,
+            batch_id=batch.id,
+            batch_name=batch.name,
+            is_substitute=False,
+        )
+
+    today = datetime.now().date()
+    sub_rows = (
+        db.query(SessionOverride, Lab, Batch)
+        .join(Lab, SessionOverride.lab_id == Lab.id)
+        .join(Batch, SessionOverride.batch_id == Batch.id)
+        .filter(
+            SessionOverride.substitute_faculty_id == faculty.id,
+            SessionOverride.override_date == today,
+            SessionOverride.override_type != "cancelled",
+            Lab.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .all()
+    )
+    for _, lab, batch in sub_rows:
+        items.setdefault(
+            (lab.id, batch.id),
+            FacultySectionOut(
+                lab_id=lab.id,
+                lab_code=lab.code,
+                lab_name=lab.name,
+                batch_id=batch.id,
+                batch_name=batch.name,
+                is_substitute=True,
+            ),
+        )
+    return list(items.values())
+
+
+@app.get("/faculty/students", response_model=list[FacultyStudentOut])
+def faculty_list_students(
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """List students in the faculty member's assigned/substitute sections with progress counts."""
+    allowed_pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
+    allowed_lab_ids = _get_faculty_lab_ids(db, faculty.id)
+    allowed_batch_ids = {b for _, b in allowed_pairs}
+    if not allowed_batch_ids:
+        return []
+
+    enroll_rows = (
+        db.query(StudentEnrollment, User, Batch)
+        .join(User, StudentEnrollment.student_id == User.id)
+        .join(Batch, StudentEnrollment.batch_id == Batch.id)
+        .filter(
+            StudentEnrollment.batch_id.in_(allowed_batch_ids),
+            StudentEnrollment.is_active.is_(True),
+            Batch.is_active.is_(True),
+            User.role == "student",
+        )
+        .order_by(User.reg_no.asc())
+        .all()
+    )
+    students_by_id: dict[int, User] = {}
+    batches_by_student: dict[int, list[str]] = {}
+    for _, stu, batch in enroll_rows:
+        students_by_id[stu.id] = stu
+        bnames = batches_by_student.setdefault(stu.id, [])
+        if batch.name not in bnames:
+            bnames.append(batch.name)
+
+    if not students_by_id:
+        return []
+
+    visible_exps = [
+        exp
+        for exp in db.query(Experiment).all()
+        if exp.lab_id is not None
+        and (
+            (exp.batch_id is None and exp.lab_id in allowed_lab_ids)
+            or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
+        )
+    ]
+    visible_exp_ids = {exp.id for exp in visible_exps}
+    total_experiments = len(visible_exp_ids)
+
+    subs = (
+        db.query(Submission)
+        .filter(
+            Submission.student_id.in_(list(students_by_id.keys())),
+            Submission.experiment_id.in_(list(visible_exp_ids)) if visible_exp_ids else False,
+        )
+        .all()
+    )
+    submitted_counts: dict[int, int] = {}
+    approved_counts: dict[int, int] = {}
+    for sub in subs:
+        submitted_counts[sub.student_id] = submitted_counts.get(sub.student_id, 0) + 1
+        if sub.status == "approved":
+            approved_counts[sub.student_id] = approved_counts.get(sub.student_id, 0) + 1
+
+    return [
+        FacultyStudentOut(
+            id=stu.id,
+            name=stu.name,
+            reg_no=stu.reg_no,
+            email=stu.email,
+            batch_names=batches_by_student.get(stu.id, []),
+            submitted_count=submitted_counts.get(stu.id, 0),
+            approved_count=approved_counts.get(stu.id, 0),
+            total_experiments=total_experiments,
+        )
+        for stu in students_by_id.values()
+    ]
+
+
+@app.get("/faculty/reschedules", response_model=list[SessionOverrideOut])
+def faculty_list_reschedules(
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """List session overrides/reschedules for the faculty member's assigned sections."""
+    pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
+    if not pairs:
+        return []
+    rows = (
+        db.query(SessionOverride)
+        .order_by(SessionOverride.override_date.desc(), SessionOverride.start_time.asc())
+        .all()
+    )
+    return [row for row in rows if (row.lab_id, row.batch_id) in pairs]
+
+
+@app.post("/faculty/reschedules", response_model=SessionOverrideOut, status_code=status.HTTP_201_CREATED)
+def faculty_create_reschedule(
+    payload: FacultyRescheduleCreate,
+    faculty: User = Depends(require_faculty),
+    db: Session = Depends(get_db),
+):
+    """Reschedule a lab session for a holiday or makeup (faculty only, own sections)."""
+    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
+    if (payload.lab_id, payload.batch_id) not in _get_faculty_lab_batch_pairs(db, faculty.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only reschedule sessions for your assigned sections",
+        )
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="end_time must be after start_time",
+        )
+    row = SessionOverride(
+        lab_id=payload.lab_id,
+        batch_id=payload.batch_id,
+        override_date=payload.override_date,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        override_type=payload.override_type,
+        note=payload.note.strip(),
+    )
     db.add(row)
     db.commit()
     db.refresh(row)

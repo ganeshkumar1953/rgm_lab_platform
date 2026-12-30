@@ -160,6 +160,7 @@ class Submission(Base):
     result = Column(Text, nullable=False)
     status = Column(String, nullable=False, default="submitted")
     faculty_comment = Column(Text, nullable=False, default="")
+    marks = Column(Integer, nullable=True)
     submitted_at = Column(DateTime, nullable=False, default=utc_now)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
@@ -193,6 +194,7 @@ class SubmissionVersion(Base):
     result = Column(Text, nullable=False)
     status = Column(String, nullable=False, default="submitted")
     faculty_comment = Column(Text, nullable=False, default="")
+    marks = Column(Integer, nullable=True)
     submitted_at = Column(DateTime, nullable=False, default=utc_now)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
@@ -330,3 +332,19 @@ class ExperimentUnlock(Base):
     is_unlocked = Column(Boolean, nullable=False, default=True)
     unlocked_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class MarkAuditLog(Base):
+    """Audit trail for all faculty mark assignments and changes."""
+
+    __tablename__ = "mark_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    submission_id = Column(Integer, ForeignKey("submissions.id"), nullable=False, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    changed_by = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    old_marks = Column(Integer, nullable=True)
+    new_marks = Column(Integer, nullable=True)
+    reason = Column(String, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=utc_now)

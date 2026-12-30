@@ -176,17 +176,27 @@ class SubmissionOut(BaseModel):
     result: str
     status: Literal["submitted", "approved", "changes_requested"]
     faculty_comment: str
+    marks: Optional[int] = None
     submitted_at: datetime
     reviewed_at: Optional[datetime] = None
 
 
+class SimilarCodeMatchOut(BaseModel):
+    """Indicates another student's submission has high code similarity."""
+
+    student_reg_no: str
+    student_name: str
+    similarity_percent: int
+
+
 class FacultySubmissionOut(SubmissionOut):
-    """Submission row enriched with experiment and student details for faculty view."""
+    """Submission row enriched with experiment, student, and similarity details for faculty view."""
 
     experiment_number: int
     experiment_title: str
     student_name: str
     student_reg_no: str
+    similar_matches: list[SimilarCodeMatchOut] = Field(default_factory=list)
 
 
 class SubmissionVersionOut(BaseModel):
@@ -261,6 +271,13 @@ class SubmissionReviewRequest(BaseModel):
     """Payload for PATCH /submissions/{submission_id}/review (faculty only)."""
 
     status: Literal["approved", "changes_requested"]
+    comment: str = Field("", max_length=MAX_COMMENT_CHARS)
+    marks: Optional[int] = Field(default=None, ge=0, le=100)
+
+
+class SubmissionReopenRequest(BaseModel):
+    """Payload for POST /submissions/{submission_id}/reopen (faculty only)."""
+
     comment: str = Field("", max_length=MAX_COMMENT_CHARS)
 
 
@@ -623,3 +640,71 @@ class ExperimentUnlockUpdate(BaseModel):
 
     batch_id: int = Field(..., ge=1)
     is_unlocked: bool
+
+
+class MarkAuditLogOut(BaseModel):
+    """Audit log entry for a submission mark change."""
+
+    id: int
+    submission_id: int
+    experiment_id: int
+    student_id: int
+    changed_by: int
+    changed_by_name: str
+    old_marks: Optional[int] = None
+    new_marks: Optional[int] = None
+    reason: str
+    created_at: datetime
+
+
+class FacultySectionOut(BaseModel):
+    """Assigned or substitute lab+batch section for a faculty member."""
+
+    lab_id: int
+    lab_code: str
+    lab_name: str
+    batch_id: int
+    batch_name: str
+    is_substitute: bool = False
+
+
+class FacultyStudentOut(BaseModel):
+    """Student progress summary for faculty Students view."""
+
+    id: int
+    name: str
+    reg_no: str
+    email: Optional[str] = None
+    batch_names: list[str]
+    submitted_count: int
+    approved_count: int
+    total_experiments: int
+
+
+class FacultyRescheduleCreate(BaseModel):
+    """Faculty payload to reschedule or add a makeup/holiday override session."""
+
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+    override_date: date
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    override_type: Literal["makeup", "rescheduled", "cancelled"] = "makeup"
+    note: str = Field("", max_length=200)
+
+
+class SessionOverrideOut(BaseModel):
+    """Session override / reschedule response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lab_id: int
+    batch_id: int
+    override_date: date
+    start_time: str
+    end_time: str
+    override_type: str
+    substitute_faculty_id: Optional[int] = None
+    note: str
+    created_at: datetime

@@ -159,13 +159,101 @@ export function fetchSubmissions(token, experimentId = null) {
   return apiRequest(`/submissions${query}`, { token });
 }
 
+/** Call POST /experiments/from-file (faculty only, multipart form). */
+export async function createExperimentFromFile(token, formData) {
+  const response = await fetch(`${API_BASE_URL}/experiments/from-file`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: formData,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map((item) => item.msg || JSON.stringify(item)).join("; ")
+      : data.detail;
+    throw new Error(detail || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+/** Call PUT /experiments/{id}/unlock (faculty or admin). */
+export function setExperimentUnlock(token, experimentId, batchId, isUnlocked) {
+  return apiRequest(`/experiments/${experimentId}/unlock`, {
+    method: "PUT",
+    token,
+    body: { batch_id: batchId, is_unlocked: isUnlocked },
+  });
+}
+
 /** Call PATCH /submissions/{id}/review (faculty only). */
-export function reviewSubmission(token, submissionId, status, comment) {
+export function reviewSubmission(token, submissionId, status, comment, marks = null) {
+  const body = { status, comment };
+  if (marks !== null && marks !== "" && !Number.isNaN(Number(marks))) {
+    body.marks = Number(marks);
+  }
   return apiRequest(`/submissions/${submissionId}/review`, {
     method: "PATCH",
     token,
-    body: { status, comment },
+    body,
   });
+}
+
+/** Call POST /submissions/{id}/reopen (faculty only). */
+export function reopenSubmission(token, submissionId, comment = "") {
+  return apiRequest(`/submissions/${submissionId}/reopen`, {
+    method: "POST",
+    token,
+    body: { comment },
+  });
+}
+
+/** Call GET /submissions/{id}/mark-logs (faculty or admin). */
+export function fetchMarkLogs(token, submissionId) {
+  return apiRequest(`/submissions/${submissionId}/mark-logs`, { token });
+}
+
+/** Call GET /faculty/sections (faculty only). */
+export function fetchFacultySections(token) {
+  return apiRequest("/faculty/sections", { token });
+}
+
+/** Call GET /faculty/students (faculty only). */
+export function fetchFacultyStudents(token) {
+  return apiRequest("/faculty/students", { token });
+}
+
+/** Call GET /faculty/reschedules (faculty only). */
+export function fetchFacultyReschedules(token) {
+  return apiRequest("/faculty/reschedules", { token });
+}
+
+/** Call POST /faculty/reschedules (faculty only). */
+export function createFacultyReschedule(token, payload) {
+  return apiRequest("/faculty/reschedules", {
+    method: "POST",
+    token,
+    body: payload,
+  });
+}
+
+/** Call GET /students/{student_id}/record/pdf (faculty or student). */
+export async function downloadStudentRecord(token, studentId, regNo) {
+  const response = await fetch(`${API_BASE_URL}/students/${studentId}/record/pdf`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.detail || `Failed to download record (${response.status})`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `lab_record_${regNo}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 /** Call GET /record/pdf (student only) and trigger a browser download. */

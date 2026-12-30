@@ -3535,3 +3535,101 @@ def test_slice3_timetable_unlocks_error_free_submit_lock_and_record_pdf(client, 
     pdf_ok = client.get(f"/record/pdf?lab_id={lab_id}", headers=stu)
     assert pdf_ok.status_code == 200
     assert pdf_ok.content.startswith(b"%PDF")
+
+
+def test_slice4_faculty_marks_audit_reopen_similarity_reschedule_and_file(client, monkeypatch):
+    """Verify Slice 4: file experiment create, sections/students, marks+audit log, reopen, similar-code warning, and reschedules."""
+    import main as main_mod
+
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    _assign_student_to_faculty(client, "24091A0502", "FAC001", lab_code=info["lab"]["code"], batch_name=info["batch"]["name"])
+    lab_id = info["lab"]["id"]
+    batch_id = info["batch"]["id"]
+
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu1 = _auth_header(client, "24091A0501", "student123")
+    stu2 = _auth_header(client, "24091A0502", "student123")
+
+    # 1. Faculty sections & students
+    secs = client.get("/faculty/sections", headers=fac)
+    assert secs.status_code == 200 and len(secs.json()) >= 1
+    stus = client.get("/faculty/students", headers=fac)
+    assert stus.status_code == 200
+    assert {s["reg_no"] for s in stus.json()} == {"24091A0501", "24091A0502"}
+
+    # 2. Create experiment from uploaded file
+    exp_file = client.post(
+        "/experiments/from-file",
+        headers=fac,
+        data={
+            "number": "10",
+            "title": "File Exp",
+            "aim": "Faculty Aim",
+            "description": "Faculty Description",
+            "algorithm": "Faculty Algorithm",
+            "experiment_date": "2026-12-20",
+            "lab_id": str(lab_id),
+            "batch_id": str(batch_id),
+        },
+        files={"file": ("notes.txt", b"Reference problem statement", "text/plain")},
+    )
+    assert exp_file.status_code == 201
+    exp_id = exp_file.json()["id"]
+
+    # 3. Mock execution, submit nearly identical code from two students -> similar-code warning
+    async def _fake_exec(request, user_id, code, dataset_mounts=None):
+        return {"stdout": "42\n", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(main_mod, "_execute_via_queue", _fake_exec)
+    shared_code = "def solve(n):\n    total = 0\n    for i in range(n):\n        total += i\n    return total\nprint(solve(10))\n"
+    assert client.post("/run", headers=stu1, json={"language": "python", "code": shared_code, "experiment_id": exp_id}).status_code == 200
+    s1 = client.post(f"/experiments/{exp_id}/submit", headers=stu1, json={"code": shared_code, "result": "45"}).json()
+
+    assert client.post("/run", headers=stu2, json={"language": "python", "code": shared_code, "experiment_id": exp_id}).status_code == 200
+    client.post(f"/experiments/{exp_id}/submit", headers=stu2, json={"code": shared_code, "result": "45"})
+
+    subs = client.get(f"/submissions?experiment_id={exp_id}", headers=fac).json()
+    assert len(subs) == 2
+    assert all(len(s["similar_matches"]) == 1 and s["similar_matches"][0]["similarity_percent"] >= 80 for s in subs)
+
+    # 4. Approve with marks -> mark change logged -> update marks -> logged again
+    r1 = client.patch(
+        f"/submissions/{s1['id']}/review",
+        headers=fac,
+        json={"status": "approved", "comment": "Well done", "marks": 90},
+    )
+    assert r1.status_code == 200 and r1.json()["marks"] == 90
+
+    r2 = client.patch(
+        f"/submissions/{s1['id']}/review",
+        headers=fac,
+        json={"status": "approved", "comment": "Adjusted", "marks": 95},
+    )
+    assert r2.status_code == 200 and r2.json()["marks"] == 95
+
+    logs = client.get(f"/submissions/{s1['id']}/mark-logs", headers=fac).json()
+    assert len(logs) == 2
+    assert logs[0]["old_marks"] == 90 and logs[0]["new_marks"] == 95
+    assert logs[1]["old_marks"] is None and logs[1]["new_marks"] == 90
+
+    # 5. Reopen locked approved submission -> student can resubmit
+    reopen = client.post(f"/submissions/{s1['id']}/reopen", headers=fac, json={"comment": "Add edge case"})
+    assert reopen.status_code == 200 and reopen.json()["status"] == "changes_requested"
+    assert client.post(f"/experiments/{exp_id}/submit", headers=stu1, json={"code": shared_code, "result": "45 updated"}).status_code == 200
+
+    # 6. Faculty reschedule / makeup session
+    resched = client.post(
+        "/faculty/reschedules",
+        headers=fac,
+        json={
+            "lab_id": lab_id,
+            "batch_id": batch_id,
+            "override_date": "2026-12-31",
+            "start_time": "14:00",
+            "end_time": "16:00",
+            "override_type": "makeup",
+            "note": "Holiday makeup",
+        },
+    )
+    assert resched.status_code == 201
+    assert len(client.get("/faculty/reschedules", headers=fac).json()) >= 1

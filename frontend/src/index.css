@@ -898,6 +898,30 @@ button.link-btn:hover:not(:disabled) {
   color: #9ca3af;
 }
 
+/* Slice 4: Faculty secondary buttons and similarity warning */
+.secondary-sm-btn {
+  width: auto;
+  padding: 0.35rem 0.7rem;
+  background-color: #374151;
+  color: #e5e7eb;
+  border: 1px solid #4b5563;
+  font-size: 0.82rem;
+}
+
+.secondary-sm-btn:hover:not(:disabled) {
+  background-color: #4b5563;
+}
+
+.similarity-warning {
+  margin-top: 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 6px;
+  background-color: #451a03;
+  border: 1px solid #d97706;
+  color: #fef3c7;
+  font-size: 0.85rem;
+}
+
 @media (max-width: 760px) {
   .student-shell {
     flex-direction: column;
