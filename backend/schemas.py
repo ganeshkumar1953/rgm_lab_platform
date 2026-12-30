@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # Request size limits to protect server memory and database storage
@@ -15,10 +15,21 @@ MAX_COMMENT_CHARS = 5_000
 
 
 class LoginRequest(BaseModel):
-    """Payload for POST /login."""
+    """Payload for POST /login (supports legacy `reg_no` or `identifier`, plus optional 2FA)."""
 
-    reg_no: str = Field(..., max_length=50)
+    identifier: Optional[str] = Field(default=None, max_length=120)
+    reg_no: Optional[str] = Field(default=None, max_length=120)
     password: str = Field(..., max_length=128)
+    totp_code: Optional[str] = Field(default=None, max_length=12)
+    recovery_code: Optional[str] = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def require_identifier_or_reg_no(self):
+        ident = (self.identifier or self.reg_no or "").strip()
+        if not ident:
+            raise ValueError("Provide either 'identifier' or 'reg_no'.")
+        self.identifier = ident
+        return self
 
 
 class TokenResponse(BaseModel):
@@ -26,10 +37,12 @@ class TokenResponse(BaseModel):
 
     access_token: str
     token_type: str = "bearer"
+    expires_in: int = 900
+    requires_2fa_setup: bool = False
 
 
 class UserOut(BaseModel):
-    """Public user information (never includes password_hash)."""
+    """Public user information (never includes password_hash or TOTP secrets)."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -37,6 +50,10 @@ class UserOut(BaseModel):
     name: str
     reg_no: str
     role: Literal["admin", "student", "faculty"]
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    is_activated: bool = False
+    totp_enabled: bool = False
 
 
 class RunCodeRequest(BaseModel):

@@ -1,8 +1,10 @@
-"""Password hashing (bcrypt) and JWT authentication helpers."""
+"""Password hashing (bcrypt) and short-lived revocable JWT authentication helpers."""
 
+from datetime import datetime, timedelta, timezone
 import os
 import secrets
-from datetime import datetime, timedelta, timezone
+from typing import Optional
+import uuid
 
 import bcrypt
 import jwt
@@ -10,16 +12,27 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from auth_models import RevokedToken
 from database import get_db
-from models import User
+from models import User, utc_now
 
 # Use JWT_SECRET_KEY from the environment, or generate a random key for this process
 SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
+DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES = 15
+SETUP_2FA_TOKEN_EXPIRE_MINUTES = 10
 
 # Reads the "Authorization: Bearer <token>" header
 bearer_scheme = HTTPBearer()
+
+
+def get_access_token_expire_minutes() -> int:
+    """Return configured short-lived token lifetime in minutes (default 15)."""
+    raw = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", str(DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES
 
 
 def hash_password(password: str) -> str:
@@ -36,22 +49,72 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     )
 
 
-def create_access_token(user_id: int, role: str) -> str:
-    """Create a signed JWT containing the user's id and role."""
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+def create_access_token(
+    user_id: int,
+    role: str,
+    token_version: int = 1,
+    scope: str = "access",
+    expires_minutes: Optional[int] = None,
+) -> str:
+    """Create a short-lived signed JWT containing sub, role, jti, token_version, and scope."""
+    ttl = (
+        expires_minutes
+        if expires_minutes is not None
+        else (
+            SETUP_2FA_TOKEN_EXPIRE_MINUTES
+            if scope == "2fa_setup"
+            else get_access_token_expire_minutes()
+        )
+    )
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=ttl)
     payload = {
         "sub": str(user_id),
         "role": role,
+        "jti": uuid.uuid4().hex,
+        "tv": token_version,
+        "scope": scope,
+        "iat": now,
         "exp": expire,
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
-    db: Session = Depends(get_db),
-) -> User:
-    """Validate the Bearer JWT and return the matching User row."""
+def decode_access_token(token: str) -> dict:
+    """Decode and validate a JWT signature and expiry."""
+    return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+
+
+def revoke_token_jti(db: Session, payload: dict) -> None:
+    """Persist a token's jti in revoked_tokens so it cannot be reused after logout."""
+    jti = payload.get("jti")
+    if not jti:
+        return
+    if db.query(RevokedToken.id).filter(RevokedToken.jti == jti).first() is not None:
+        return
+    exp_ts = payload.get("exp")
+    if isinstance(exp_ts, (int, float)):
+        expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).replace(tzinfo=None)
+    else:
+        expires_at = utc_now() + timedelta(minutes=get_access_token_expire_minutes())
+    db.add(
+        RevokedToken(
+            jti=str(jti),
+            user_id=int(payload["sub"]),
+            expires_at=expires_at,
+            revoked_at=utc_now(),
+        )
+    )
+    # Opportunistically prune already-expired revocation rows
+    db.query(RevokedToken).filter(RevokedToken.expires_at < utc_now()).delete()
+    db.commit()
+
+
+def _resolve_user_from_token(
+    credentials: HTTPAuthorizationCredentials,
+    db: Session,
+    allow_2fa_setup: bool = False,
+) -> tuple[User, dict]:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired token",
@@ -59,18 +122,64 @@ def get_current_user(
     )
 
     try:
-        payload = jwt.decode(
-            credentials.credentials,
-            SECRET_KEY,
-            algorithms=[ALGORITHM],
-        )
+        payload = decode_access_token(credentials.credentials)
         user_id = int(payload.get("sub", ""))
     except (jwt.PyJWTError, ValueError):
         raise unauthorized
 
+    jti = payload.get("jti")
+    if jti:
+        revoked = (
+            db.query(RevokedToken.id).filter(RevokedToken.jti == str(jti)).first()
+        )
+        if revoked is not None:
+            raise unauthorized
+
     user = db.query(User).filter(User.id == user_id).first()
     if user is None:
         raise unauthorized
+
+    # Check token_version for instant revocation on password change/reset/activation
+    token_tv = payload.get("tv")
+    if token_tv is not None and int(token_tv) != int(user.token_version or 1):
+        raise unauthorized
+
+    scope = payload.get("scope", "access")
+    if scope == "2fa_setup":
+        if not allow_2fa_setup:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="2FA enrollment required for faculty and admin accounts",
+            )
+    elif scope != "access":
+        raise unauthorized
+
+    return user, payload
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """Validate the Bearer JWT and return the matching User row."""
+    user, _ = _resolve_user_from_token(credentials, db, allow_2fa_setup=False)
+    return user
+
+
+def get_current_user_and_token(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> tuple[User, dict]:
+    """Return both the authenticated user and decoded JWT payload (used by logout)."""
+    return _resolve_user_from_token(credentials, db, allow_2fa_setup=True)
+
+
+def get_user_for_2fa_setup(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """Allow both normal access tokens and restricted 2fa_setup tokens for 2FA enrollment."""
+    user, _ = _resolve_user_from_token(credentials, db, allow_2fa_setup=True)
     return user
 
 

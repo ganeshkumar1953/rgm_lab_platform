@@ -1101,7 +1101,9 @@ def test_migration_adds_admin_role_preserving_existing_users(tmp_path):
 
     with sqlite3.connect(str(db_file)) as conn:
         # Inserting an admin row must now succeed
-        conn.execute("INSERT INTO users VALUES (3, 'Admin', 'ADMIN001', 'h', 'admin')")
+        conn.execute(
+            "INSERT INTO users (id, name, reg_no, password_hash, role) VALUES (3, 'Admin', 'ADMIN001', 'h', 'admin')"
+        )
         conn.commit()
         rows = conn.execute("SELECT id, reg_no, role FROM users ORDER BY id").fetchall()
         assert rows == [(1, "FAC001", "faculty"), (2, "24091A0501", "student"), (3, "ADMIN001", "admin")]
@@ -2555,3 +2557,298 @@ def test_execution_queue_endpoints_cancellation_and_cleanup(client: TestClient):
         text=True,
     ).strip()
     assert leftover == "", f"Leftover sandbox containers: {leftover}"
+
+
+# --- Auth Upgrade Tests ---
+
+
+def test_auth_activation_password_policy_and_cli_script(client: TestClient, monkeypatch):
+    from datetime import timedelta
+    import issue_auth_code
+    from auth_models import AuthCode
+    from models import utc_now
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+
+    # 1. Admin API issues activation code; stored bcrypt-hashed, never plaintext
+    issued = client.post(
+        "/admin/auth/codes",
+        headers=adm,
+        json={"reg_no": "24091A0501", "purpose": "activation", "ttl_minutes": 60},
+    )
+    assert issued.status_code == 201, issued.text
+    code1 = issued.json()["code"]
+
+    session = client.test_session_local()
+    try:
+        rows = session.query(AuthCode).filter(AuthCode.purpose == "activation").all()
+        assert len(rows) == 1
+        assert code1 not in rows[0].code_hash
+        assert rows[0].code_hash.startswith("$2")
+    finally:
+        session.close()
+
+    # 2. Password policy rejects short, reg_no-containing, and common passwords
+    for weak in ("short123", "My24091A0501Pass!", "password123", "aaaaaaaaaa"):
+        r_weak = client.post(
+            "/auth/activate",
+            json={"identifier": "24091A0501", "code": code1, "new_password": weak},
+        )
+        assert r_weak.status_code == 422, f"Expected 422 for weak password {weak}: {r_weak.text}"
+
+    # 3. Wrong code rejected
+    assert (
+        client.post(
+            "/auth/activate",
+            json={"identifier": "24091A0501", "code": "WRONG-CODE-0000", "new_password": "Strong#Password2026"},
+        ).status_code
+        == 400
+    )
+
+    # 4. Expired code rejected
+    session = client.test_session_local()
+    try:
+        row = session.query(AuthCode).first()
+        row.expires_at = utc_now() - timedelta(minutes=1)
+        session.commit()
+    finally:
+        session.close()
+
+    assert (
+        client.post(
+            "/auth/activate",
+            json={"identifier": "24091A0501", "code": code1, "new_password": "Strong#Password2026"},
+        ).status_code
+        == 400
+    )
+
+    # 5. CLI script issues fresh code (revoking prior unused ones)
+    monkeypatch.setattr(issue_auth_code, "engine", main.engine)
+    monkeypatch.setattr(issue_auth_code, "SessionLocal", main.SessionLocal)
+    code2, _ = issue_auth_code.issue_code_for_reg_no("24091A0501", "activation")
+
+    # Valid activation succeeds
+    act = client.post(
+        "/auth/activate",
+        json={"identifier": "24091A0501", "code": code2, "new_password": "Strong#Password2026"},
+    )
+    assert act.status_code == 200, act.text
+
+    # Single-use: replaying code2 fails
+    assert (
+        client.post(
+            "/auth/activate",
+            json={"identifier": "24091A0501", "code": code2, "new_password": "Another#Password2026"},
+        ).status_code
+        == 400
+    )
+
+    # Login works with new password and reports is_activated=True
+    tok = client.post("/login", json={"identifier": "24091A0501", "password": "Strong#Password2026"})
+    assert tok.status_code == 200
+    me = client.get("/me", headers={"Authorization": f"Bearer {tok.json()['access_token']}"})
+    assert me.status_code == 200
+    assert me.json()["is_activated"] is True
+
+
+def test_auth_multi_identifier_login_and_contact(client: TestClient):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    users = client.get("/admin/users", headers=adm).json()
+    fac_id = next(u["id"] for u in users if u["reg_no"] == "FAC001")
+    stu_id = next(u["id"] for u in users if u["reg_no"] == "24091A0501")
+
+    # Set faculty email & phone
+    upd = client.patch(
+        f"/admin/users/{fac_id}/contact",
+        headers=adm,
+        json={"email": "priya.nair@rgmcet.edu.in", "phone": "+91 98765-43210"},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["email"] == "priya.nair@rgmcet.edu.in"
+    assert upd.json()["phone"] == "9876543210"
+
+    # Set student email/phone too — student still may NOT log in with non-reg_no email or phone
+    client.patch(
+        f"/admin/users/{stu_id}/contact",
+        headers=adm,
+        json={"email": "personal.stu@gmail.com", "phone": "9123456789"},
+    )
+
+    # Student: reg_no (case-insensitive) and reg_no@rgmcet.edu.in succeed
+    assert client.post("/login", json={"identifier": "24091a0501", "password": "student123"}).status_code == 200
+    assert client.post("/login", json={"identifier": "24091A0501@rgmcet.edu.in", "password": "student123"}).status_code == 200
+    assert client.post("/login", json={"identifier": "personal.stu@gmail.com", "password": "student123"}).status_code == 401
+    assert client.post("/login", json={"identifier": "9123456789", "password": "student123"}).status_code == 401
+
+    # Faculty: reg_no, reg_no@rgmcet.edu.in, email, and phone all succeed
+    for ident in ("FAC001", "fac001@rgmcet.edu.in", "PRIYA.NAIR@rgmcet.edu.in", "+91 98765 43210", "9876543210"):
+        r = client.post("/login", json={"identifier": ident, "password": "faculty123"})
+        assert r.status_code == 200, f"Faculty login failed for {ident}: {r.text}"
+
+
+def test_auth_totp_2fa_recovery_codes_and_strict_mode(client: TestClient, monkeypatch):
+    from auth_models import RecoveryCode
+    from auth_security import compute_totp
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    # Students blocked from 2FA setup
+    assert client.post("/auth/2fa/setup", headers=stu).status_code == 403
+
+    # Activate FAC001 so we can test AUTH_STRICT=true
+    c_fac = client.post(
+        "/admin/auth/codes",
+        headers=adm,
+        json={"reg_no": "FAC001", "purpose": "activation"},
+    ).json()["code"]
+    assert (
+        client.post(
+            "/auth/activate",
+            json={"identifier": "FAC001", "code": c_fac, "new_password": "Faculty#Strong2026"},
+        ).status_code
+        == 200
+    )
+
+    monkeypatch.setenv("AUTH_STRICT", "true")
+
+    # Unactivated student blocked under AUTH_STRICT=true
+    blocked_stu = client.post("/login", json={"identifier": "24091A0501", "password": "student123"})
+    assert blocked_stu.status_code == 403
+    assert "activation" in blocked_stu.json()["detail"].lower()
+
+    # Activated faculty without 2FA receives restricted 2fa_setup token
+    fac_setup_login = client.post(
+        "/login",
+        json={"identifier": "FAC001", "password": "Faculty#Strong2026"},
+    )
+    assert fac_setup_login.status_code == 200
+    assert fac_setup_login.json()["requires_2fa_setup"] is True
+    setup_headers = {"Authorization": f"Bearer {fac_setup_login.json()['access_token']}"}
+
+    # Restricted token cannot access /me or /experiments
+    assert client.get("/me", headers=setup_headers).status_code == 403
+    assert client.get("/experiments", headers=setup_headers).status_code == 403
+
+    # Restricted token CAN run /auth/2fa/setup and /auth/2fa/confirm
+    setup_resp = client.post("/auth/2fa/setup", headers=setup_headers)
+    assert setup_resp.status_code == 200, setup_resp.text
+    secret = setup_resp.json()["secret"]
+    assert "otpauth://totp/" in setup_resp.json()["otpauth_uri"]
+
+    # Wrong TOTP fails confirm
+    assert client.post("/auth/2fa/confirm", headers=setup_headers, json={"totp_code": "000000"}).status_code == 400
+
+    # Valid TOTP enables 2FA and returns 8 single-use recovery codes (stored hashed)
+    totp_now = compute_totp(secret)
+    conf = client.post("/auth/2fa/confirm", headers=setup_headers, json={"totp_code": totp_now})
+    assert conf.status_code == 200, conf.text
+    rec_codes = conf.json()["recovery_codes"]
+    assert len(rec_codes) == 8
+
+    session = client.test_session_local()
+    try:
+        db_recs = session.query(RecoveryCode).all()
+        assert len(db_recs) == 8
+        assert all(rc not in r.code_hash for r in db_recs for rc in rec_codes)
+    finally:
+        session.close()
+
+    # Login now requires 2FA code
+    assert client.post("/login", json={"identifier": "FAC001", "password": "Faculty#Strong2026"}).status_code == 401
+    # Login succeeds with valid TOTP
+    ok_totp = client.post(
+        "/login",
+        json={"identifier": "FAC001", "password": "Faculty#Strong2026", "totp_code": compute_totp(secret)},
+    )
+    assert ok_totp.status_code == 200
+    assert ok_totp.json()["requires_2fa_setup"] is False
+    fac_headers = {"Authorization": f"Bearer {ok_totp.json()['access_token']}"}
+    assert client.get("/me", headers=fac_headers).json()["totp_enabled"] is True
+
+    # Login succeeds with a single-use recovery code, and replaying the same code fails
+    ok_rec = client.post(
+        "/login",
+        json={"identifier": "FAC001", "password": "Faculty#Strong2026", "recovery_code": rec_codes[0]},
+    )
+    assert ok_rec.status_code == 200
+    assert (
+        client.post(
+            "/login",
+            json={"identifier": "FAC001", "password": "Faculty#Strong2026", "recovery_code": rec_codes[0]},
+        ).status_code
+        == 401
+    )
+
+    # Disable 2FA
+    dis = client.post(
+        "/auth/2fa/disable",
+        headers=fac_headers,
+        json={"current_password": "Faculty#Strong2026", "totp_code": compute_totp(secret)},
+    )
+    assert dis.status_code == 200
+    assert client.get("/me", headers=fac_headers).json()["totp_enabled"] is False
+
+
+def test_auth_logout_password_change_reset_rate_limit_and_security_events(client: TestClient, monkeypatch):
+    adm = _auth_header(client, "ADMIN001", "admin123")
+
+    # 1. Short-lived token (default 15m = 900s) & explicit logout revokes token immediately
+    login1 = client.post("/login", json={"identifier": "24091A0501", "password": "student123"})
+    assert login1.status_code == 200
+    assert login1.json()["expires_in"] == 900
+    h1 = {"Authorization": f"Bearer {login1.json()['access_token']}"}
+    assert client.get("/me", headers=h1).status_code == 200
+    assert client.post("/auth/logout", headers=h1).status_code == 200
+    assert client.get("/me", headers=h1).status_code == 401
+
+    # 2. Password change revokes ALL active tokens (token_version bump)
+    h2 = _auth_header(client, "24091A0501", "student123")
+    h3 = _auth_header(client, "24091A0501", "student123")
+    chg = client.post(
+        "/auth/change-password",
+        headers=h2,
+        json={"current_password": "student123", "new_password": "Changed#Password2026"},
+    )
+    assert chg.status_code == 200
+    assert client.get("/me", headers=h2).status_code == 401
+    assert client.get("/me", headers=h3).status_code == 401
+
+    # 3. Persistent lockout + admin password reset clears lockout & revokes old tokens
+    h_before_reset = _auth_header(client, "24091A0501", "Changed#Password2026")
+    for _ in range(5):
+        client.post("/login", json={"identifier": "24091A0501", "password": "wrong"})
+    assert client.post("/login", json={"identifier": "24091A0501", "password": "Changed#Password2026"}).status_code == 429
+
+    reset_code = client.post(
+        "/admin/auth/codes",
+        headers=adm,
+        json={"reg_no": "24091A0501", "purpose": "password_reset"},
+    ).json()["code"]
+    rst = client.post(
+        "/auth/password-reset",
+        json={"identifier": "24091A0501", "code": reset_code, "new_password": "Reset#Password2026"},
+    )
+    assert rst.status_code == 200
+    assert client.get("/me", headers=h_before_reset).status_code == 401
+    assert client.post("/login", json={"identifier": "24091A0501", "password": "Reset#Password2026"}).status_code == 200
+
+    # 4. Security events logged without leaking any secrets
+    events = client.get("/admin/security-events?limit=100", headers=adm)
+    assert events.status_code == 200
+    event_types = {e["event_type"] for e in events.json()}
+    assert {"login_success", "login_failed", "logout", "password_changed", "password_reset", "auth_code_issued"}.issubset(event_types)
+    raw_dump = str(events.json())
+    for secret_val in ("Changed#Password2026", "Reset#Password2026", reset_code, "student123"):
+        assert secret_val not in raw_dump
+
+    # 5. Auth rate limiting returns 429 when burst limit exceeded
+    from auth_security import reset_rate_limits
+
+    reset_rate_limits()
+    monkeypatch.setenv("AUTH_RATE_LIMIT_PER_MIN", "3")
+    for _ in range(3):
+        r = client.post("/login", json={"identifier": "24091A0502", "password": "student123"})
+        assert r.status_code == 200
+    limited = client.post("/login", json={"identifier": "24091A0502", "password": "student123"})
+    assert limited.status_code == 429

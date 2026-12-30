@@ -36,6 +36,14 @@ class User(Base):
     reg_no = Column(String, unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)
     role = Column(String, nullable=False)  # "admin", "student", or "faculty"
+    email = Column(String, unique=True, index=True, nullable=True)
+    phone = Column(String, unique=True, index=True, nullable=True)
+    is_activated = Column(Boolean, nullable=False, default=False, server_default="0")
+    activated_at = Column(DateTime, nullable=True)
+    token_version = Column(Integer, nullable=False, default=1, server_default="1")
+    totp_secret = Column(String, nullable=True)
+    totp_pending_secret = Column(String, nullable=True)
+    totp_enabled = Column(Boolean, nullable=False, default=False, server_default="0")
 
 
 class Lab(Base):

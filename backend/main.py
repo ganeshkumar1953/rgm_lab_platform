@@ -13,13 +13,54 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from allocation_pdf import apply_allocation_mappings, preview_allocation_pdf
+import auth_models  # noqa: F401 — register auth tables on Base
 from auth import (
+    SETUP_2FA_TOKEN_EXPIRE_MINUTES,
     create_access_token,
+    get_access_token_expire_minutes,
     get_current_user,
+    get_current_user_and_token,
+    get_user_for_2fa_setup,
+    hash_password,
     require_admin,
     require_faculty,
     require_student,
+    revoke_token_jti,
     verify_password,
+)
+from auth_models import SecurityEvent
+from auth_schemas import (
+    ActivateAccountRequest,
+    AdminIssueAuthCodeRequest,
+    AdminIssueAuthCodeResponse,
+    AdminUserContactUpdate,
+    ChangePasswordRequest,
+    MessageResponse,
+    PasswordResetRequest,
+    SecurityEventOut,
+    TotpConfirmRequest,
+    TotpConfirmResponse,
+    TotpDisableRequest,
+    TotpSetupResponse,
+)
+from auth_security import (
+    build_totp_uri,
+    check_auth_rate_limit,
+    check_login_lockout,
+    clear_login_lockout,
+    consume_recovery_code,
+    generate_totp_secret,
+    is_auth_strict,
+    issue_auth_code,
+    log_security_event,
+    normalize_phone,
+    record_failed_login,
+    replace_recovery_codes,
+    reset_rate_limits,
+    resolve_user_by_identifier,
+    validate_password_strength,
+    verify_and_consume_auth_code,
+    verify_totp_code,
 )
 from database import Base, SessionLocal, engine, get_db
 from datasets import (
@@ -154,6 +195,29 @@ def _migrate_db() -> None:
     _migrate_users_role_constraint()
 
     with engine.begin() as conn:
+        user_cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(users)"))
+        ]
+        user_additions = [
+            ("email", "ALTER TABLE users ADD COLUMN email VARCHAR"),
+            ("phone", "ALTER TABLE users ADD COLUMN phone VARCHAR"),
+            ("is_activated", "ALTER TABLE users ADD COLUMN is_activated BOOLEAN NOT NULL DEFAULT 0"),
+            ("activated_at", "ALTER TABLE users ADD COLUMN activated_at DATETIME"),
+            ("token_version", "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"),
+            ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret VARCHAR"),
+            ("totp_pending_secret", "ALTER TABLE users ADD COLUMN totp_pending_secret VARCHAR"),
+            ("totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN NOT NULL DEFAULT 0"),
+        ]
+        for col_name, ddl in user_additions:
+            if col_name not in user_cols:
+                conn.execute(text(ddl))
+        conn.execute(
+            text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)")
+        )
+        conn.execute(
+            text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_phone ON users (phone)")
+        )
+
         cols = [
             row[1] for row in conn.execute(text("PRAGMA table_info(experiments)"))
         ]
@@ -393,12 +457,6 @@ def _validate_experiment_scope(db: Session, lab_id: int, batch_id: int) -> tuple
 
 # --- Authentication ---
 
-# Track failed login attempts per reg_no in memory (5 failures -> 5 min lock)
-MAX_FAILED_LOGIN_ATTEMPTS = 5
-LOGIN_LOCKOUT_SECONDS = 5 * 60
-_login_attempts_lock = threading.Lock()
-_login_attempts: dict[str, dict[str, float | int]] = {}
-
 
 def _format_lock_detail(seconds_left: int) -> str:
     """Return a readable lockout error message for the remaining duration."""
@@ -415,54 +473,647 @@ def _format_lock_detail(seconds_left: int) -> str:
     )
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_auth_rate_limit(request: Request, db: Session, bucket: str, identifier: str = "") -> None:
+    ip = _client_ip(request)
+    if not check_auth_rate_limit(f"{bucket}:{ip}", now_fn=time.time):
+        log_security_event(
+            db,
+            event_type="rate_limited",
+            identifier=identifier or None,
+            ip_address=ip,
+            success=False,
+            detail=f"Rate limit exceeded on {bucket}",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please try again in a minute.",
+        )
+
+
 def _reset_login_lockouts() -> None:
-    """Clear in-memory login lockout state (used by tests)."""
-    with _login_attempts_lock:
-        _login_attempts.clear()
+    """Clear rate limits and persistent login lockouts (used by tests)."""
+    reset_rate_limits()
+    from sqlalchemy import text
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM login_lockouts"))
+    except Exception:
+        pass
 
 
 @app.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    """Authenticate a user by reg_no and password and return a JWT."""
-    reg_no = payload.reg_no.strip()
-    now = time.time()
+def login(
+    payload: LoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Authenticate by reg_no, reg_no@rgmcet.edu.in, or (faculty/admin) email/phone."""
+    identifier = (payload.identifier or payload.reg_no or "").strip()
+    ip = _client_ip(request)
+    _enforce_auth_rate_limit(request, db, "login", identifier)
 
-    with _login_attempts_lock:
-        entry = _login_attempts.get(reg_no)
-        if entry is not None:
-            locked_until = float(entry.get("locked_until", 0.0))
-            if locked_until > now:
-                remaining = int(locked_until - now + 0.999)
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=_format_lock_detail(remaining),
-                )
-            if locked_until:
-                # Lock period expired; start fresh
-                _login_attempts.pop(reg_no, None)
+    remaining = check_login_lockout(db, identifier, now_fn=time.time)
+    if remaining is not None:
+        log_security_event(
+            db,
+            event_type="login_locked",
+            identifier=identifier,
+            ip_address=ip,
+            success=False,
+            detail="Login attempt while locked out",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=_format_lock_detail(remaining),
+        )
 
-    user = db.query(User).filter(User.reg_no == reg_no).first()
+    user = resolve_user_by_identifier(db, identifier)
     if user is None or not verify_password(payload.password, user.password_hash):
-        with _login_attempts_lock:
-            entry = _login_attempts.get(reg_no, {"count": 0, "locked_until": 0.0})
-            new_count = int(entry["count"]) + 1
-            if new_count >= MAX_FAILED_LOGIN_ATTEMPTS:
-                _login_attempts[reg_no] = {
-                    "count": new_count,
-                    "locked_until": now + LOGIN_LOCKOUT_SECONDS,
-                }
-            else:
-                _login_attempts[reg_no] = {"count": new_count, "locked_until": 0.0}
+        triggered_lock = record_failed_login(db, identifier, now_fn=time.time)
+        log_security_event(
+            db,
+            event_type="login_failed",
+            user_id=user.id if user else None,
+            identifier=identifier,
+            ip_address=ip,
+            success=False,
+            detail="Invalid credentials" + (" (account locked)" if triggered_lock else ""),
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid registration number or password",
         )
 
-    with _login_attempts_lock:
-        _login_attempts.pop(reg_no, None)
+    strict = is_auth_strict()
+    if strict and not user.is_activated:
+        log_security_event(
+            db,
+            event_type="login_blocked_unactivated",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="Account not activated under AUTH_STRICT",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account activation required. Activate your account with an admin-issued code.",
+        )
 
-    token = create_access_token(user_id=user.id, role=user.role)
-    return TokenResponse(access_token=token)
+    # TOTP 2FA verification for faculty/admin when enabled
+    if user.role in ("faculty", "admin") and user.totp_enabled:
+        used_recovery = False
+        if payload.totp_code:
+            ok_2fa = verify_totp_code(user.totp_secret, payload.totp_code)
+        elif payload.recovery_code:
+            ok_2fa = consume_recovery_code(db, user.id, payload.recovery_code)
+            used_recovery = ok_2fa
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="2FA code required",
+            )
+
+        if not ok_2fa:
+            triggered_lock = record_failed_login(db, identifier, now_fn=time.time)
+            log_security_event(
+                db,
+                event_type="totp_failed",
+                user_id=user.id,
+                identifier=user.reg_no,
+                ip_address=ip,
+                success=False,
+                detail="Invalid 2FA or recovery code"
+                + (" (account locked)" if triggered_lock else ""),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid 2FA or recovery code",
+            )
+        if used_recovery:
+            log_security_event(
+                db,
+                event_type="recovery_code_used",
+                user_id=user.id,
+                identifier=user.reg_no,
+                ip_address=ip,
+                success=True,
+                detail="Single-use 2FA recovery code consumed",
+                commit=False,
+            )
+
+    clear_login_lockout(db, identifier)
+
+    # Under AUTH_STRICT, faculty/admin without 2FA get a restricted 2fa_setup token
+    if strict and user.role in ("faculty", "admin") and not user.totp_enabled:
+        token = create_access_token(
+            user_id=user.id,
+            role=user.role,
+            token_version=user.token_version or 1,
+            scope="2fa_setup",
+        )
+        log_security_event(
+            db,
+            event_type="login_2fa_setup_required",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=True,
+            detail="Issued restricted 2fa_setup token under AUTH_STRICT",
+        )
+        return TokenResponse(
+            access_token=token,
+            expires_in=SETUP_2FA_TOKEN_EXPIRE_MINUTES * 60,
+            requires_2fa_setup=True,
+        )
+
+    token = create_access_token(
+        user_id=user.id,
+        role=user.role,
+        token_version=user.token_version or 1,
+        scope="access",
+    )
+    log_security_event(
+        db,
+        event_type="login_success",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=ip,
+        success=True,
+        detail="Authenticated successfully",
+    )
+    return TokenResponse(
+        access_token=token,
+        expires_in=get_access_token_expire_minutes() * 60,
+        requires_2fa_setup=False,
+    )
+
+
+@app.post("/auth/activate", response_model=MessageResponse)
+def activate_account(
+    payload: ActivateAccountRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Activate an existing account using reg_no/faculty ID and an admin-issued single-use code."""
+    ip = _client_ip(request)
+    _enforce_auth_rate_limit(request, db, "activate", payload.identifier)
+
+    user = resolve_user_by_identifier(db, payload.identifier)
+    if user is None:
+        log_security_event(
+            db,
+            event_type="activation_failed",
+            identifier=payload.identifier,
+            ip_address=ip,
+            success=False,
+            detail="Account not found",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid account identifier or activation code.",
+        )
+
+    try:
+        validate_password_strength(payload.new_password, user.reg_no, user.email)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    code_row = verify_and_consume_auth_code(db, user.id, "activation", payload.code)
+    if code_row is None:
+        log_security_event(
+            db,
+            event_type="activation_failed",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="Invalid, used, or expired activation code",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, used, or expired activation code.",
+        )
+
+    now = utc_now()
+    user.password_hash = hash_password(payload.new_password)
+    user.is_activated = True
+    user.activated_at = now
+    user.token_version = (user.token_version or 1) + 1
+    clear_login_lockout(db, user.reg_no)
+    log_security_event(
+        db,
+        event_type="account_activated",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=ip,
+        success=True,
+        detail="Account activated with single-use code",
+        commit=False,
+    )
+    db.commit()
+    return MessageResponse(detail="Account activated successfully. You can now log in.")
+
+
+@app.post("/auth/logout", response_model=MessageResponse)
+def logout(
+    request: Request,
+    user_and_token: tuple[User, dict] = Depends(get_current_user_and_token),
+    db: Session = Depends(get_db),
+):
+    """Revoke the current JWT immediately."""
+    user, token_payload = user_and_token
+    revoke_token_jti(db, token_payload)
+    log_security_event(
+        db,
+        event_type="logout",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=_client_ip(request),
+        success=True,
+        detail="Token revoked via logout",
+    )
+    return MessageResponse(detail="Logged out successfully.")
+
+
+@app.post("/auth/change-password", response_model=MessageResponse)
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Change password for the logged-in user and revoke all active tokens."""
+    ip = _client_ip(request)
+    if not verify_password(payload.current_password, current_user.password_hash):
+        log_security_event(
+            db,
+            event_type="password_change_failed",
+            user_id=current_user.id,
+            identifier=current_user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="Incorrect current password",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect.",
+        )
+
+    try:
+        validate_password_strength(
+            payload.new_password, current_user.reg_no, current_user.email
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    current_user.password_hash = hash_password(payload.new_password)
+    current_user.token_version = (current_user.token_version or 1) + 1
+    log_security_event(
+        db,
+        event_type="password_changed",
+        user_id=current_user.id,
+        identifier=current_user.reg_no,
+        ip_address=ip,
+        success=True,
+        detail="Password changed; all tokens revoked",
+        commit=False,
+    )
+    db.commit()
+    return MessageResponse(detail="Password updated. Please log in again.")
+
+
+@app.post("/auth/password-reset", response_model=MessageResponse)
+def reset_password(
+    payload: PasswordResetRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Reset password using an admin-issued single-use expiring code."""
+    ip = _client_ip(request)
+    _enforce_auth_rate_limit(request, db, "password_reset", payload.identifier)
+
+    user = resolve_user_by_identifier(db, payload.identifier)
+    if user is None:
+        log_security_event(
+            db,
+            event_type="password_reset_failed",
+            identifier=payload.identifier,
+            ip_address=ip,
+            success=False,
+            detail="Account not found",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid account identifier or reset code.",
+        )
+
+    try:
+        validate_password_strength(payload.new_password, user.reg_no, user.email)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    code_row = verify_and_consume_auth_code(db, user.id, "password_reset", payload.code)
+    if code_row is None:
+        log_security_event(
+            db,
+            event_type="password_reset_failed",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="Invalid, used, or expired reset code",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, used, or expired reset code.",
+        )
+
+    user.password_hash = hash_password(payload.new_password)
+    user.token_version = (user.token_version or 1) + 1
+    clear_login_lockout(db, user.reg_no)
+    log_security_event(
+        db,
+        event_type="password_reset",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=ip,
+        success=True,
+        detail="Password reset via admin-issued code; all tokens revoked",
+        commit=False,
+    )
+    db.commit()
+    return MessageResponse(detail="Password reset successfully. Please log in.")
+
+
+@app.post("/auth/2fa/setup", response_model=TotpSetupResponse)
+def setup_2fa(
+    request: Request,
+    current_user: User = Depends(get_user_for_2fa_setup),
+    db: Session = Depends(get_db),
+):
+    """Generate a pending TOTP secret and otpauth URI for faculty or admin users."""
+    if current_user.role not in ("faculty", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="2FA is available for faculty and admin accounts only.",
+        )
+    secret = generate_totp_secret()
+    current_user.totp_pending_secret = secret
+    log_security_event(
+        db,
+        event_type="totp_setup",
+        user_id=current_user.id,
+        identifier=current_user.reg_no,
+        ip_address=_client_ip(request),
+        success=True,
+        detail="Generated pending TOTP secret",
+        commit=False,
+    )
+    db.commit()
+    return TotpSetupResponse(
+        secret=secret,
+        otpauth_uri=build_totp_uri(current_user.reg_no, secret),
+    )
+
+
+@app.post("/auth/2fa/confirm", response_model=TotpConfirmResponse)
+def confirm_2fa(
+    payload: TotpConfirmRequest,
+    request: Request,
+    current_user: User = Depends(get_user_for_2fa_setup),
+    db: Session = Depends(get_db),
+):
+    """Verify the first TOTP code, enable 2FA, and return 8 one-time recovery codes."""
+    if current_user.role not in ("faculty", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="2FA is available for faculty and admin accounts only.",
+        )
+    if not current_user.totp_pending_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Run /auth/2fa/setup before confirming 2FA.",
+        )
+    if not verify_totp_code(current_user.totp_pending_secret, payload.totp_code):
+        log_security_event(
+            db,
+            event_type="totp_failed",
+            user_id=current_user.id,
+            identifier=current_user.reg_no,
+            ip_address=_client_ip(request),
+            success=False,
+            detail="Invalid TOTP code during 2FA confirmation",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid 2FA code.",
+        )
+
+    current_user.totp_secret = current_user.totp_pending_secret
+    current_user.totp_pending_secret = None
+    current_user.totp_enabled = True
+    recovery_codes = replace_recovery_codes(db, current_user.id)
+    log_security_event(
+        db,
+        event_type="totp_enabled",
+        user_id=current_user.id,
+        identifier=current_user.reg_no,
+        ip_address=_client_ip(request),
+        success=True,
+        detail="TOTP 2FA enabled and recovery codes generated",
+        commit=False,
+    )
+    db.commit()
+    return TotpConfirmResponse(
+        detail="2FA enabled. Save these recovery codes securely; they will not be shown again.",
+        recovery_codes=recovery_codes,
+    )
+
+
+@app.post("/auth/2fa/disable", response_model=MessageResponse)
+def disable_2fa(
+    payload: TotpDisableRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Disable TOTP 2FA for faculty/admin after verifying password and TOTP/recovery code."""
+    if current_user.role not in ("faculty", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="2FA is available for faculty and admin accounts only.",
+        )
+    if not current_user.totp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="2FA is not enabled on this account.",
+        )
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect.",
+        )
+
+    ok_2fa = False
+    if payload.totp_code:
+        ok_2fa = verify_totp_code(current_user.totp_secret, payload.totp_code)
+    elif payload.recovery_code:
+        ok_2fa = consume_recovery_code(db, current_user.id, payload.recovery_code)
+    if not ok_2fa:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Valid 2FA or recovery code required to disable 2FA.",
+        )
+
+    current_user.totp_secret = None
+    current_user.totp_pending_secret = None
+    current_user.totp_enabled = False
+    db.query(auth_models.RecoveryCode).filter(
+        auth_models.RecoveryCode.user_id == current_user.id
+    ).delete()
+    log_security_event(
+        db,
+        event_type="totp_disabled",
+        user_id=current_user.id,
+        identifier=current_user.reg_no,
+        ip_address=_client_ip(request),
+        success=True,
+        detail="TOTP 2FA disabled",
+        commit=False,
+    )
+    db.commit()
+    return MessageResponse(detail="2FA disabled.")
+
+
+@app.post("/admin/auth/codes", response_model=AdminIssueAuthCodeResponse, status_code=status.HTTP_201_CREATED)
+def admin_issue_auth_code(
+    payload: AdminIssueAuthCodeRequest,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Issue a single-use expiring activation or password-reset code (admin only)."""
+    from sqlalchemy import func
+
+    user = (
+        db.query(User)
+        .filter(func.lower(User.reg_no) == payload.reg_no.strip().lower())
+        .first()
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    plain_code, row = issue_auth_code(
+        db=db,
+        user=user,
+        purpose=payload.purpose,
+        ttl_minutes=payload.ttl_minutes,
+        issued_by=admin.reg_no,
+    )
+    log_security_event(
+        db,
+        event_type="auth_code_issued",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=_client_ip(request),
+        success=True,
+        detail=f"Issued {payload.purpose} code by {admin.reg_no}",
+        commit=False,
+    )
+    db.commit()
+    return AdminIssueAuthCodeResponse(
+        user_id=user.id,
+        reg_no=user.reg_no,
+        purpose=payload.purpose,
+        code=plain_code,
+        expires_at=row.expires_at,
+    )
+
+
+@app.patch("/admin/users/{user_id}/contact", response_model=UserOut)
+def admin_update_user_contact(
+    user_id: int,
+    payload: AdminUserContactUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Set or update a user's email and phone (admin only, enables faculty email/phone login)."""
+    from sqlalchemy import func
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if payload.email is not None:
+        cleaned_email = payload.email.strip().lower() or None
+        if cleaned_email:
+            conflict = (
+                db.query(User)
+                .filter(func.lower(User.email) == cleaned_email, User.id != user.id)
+                .first()
+            )
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Email is already in use.",
+                )
+        user.email = cleaned_email
+
+    if payload.phone is not None:
+        cleaned_phone = normalize_phone(payload.phone) or None
+        if cleaned_phone:
+            conflict = (
+                db.query(User)
+                .filter(User.phone == cleaned_phone, User.id != user.id)
+                .first()
+            )
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Phone number is already in use.",
+                )
+        user.phone = cleaned_phone
+
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.get("/admin/security-events", response_model=list[SecurityEventOut])
+def admin_list_security_events(
+    event_type: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List recent secret-free security audit events (admin only)."""
+    query = db.query(SecurityEvent)
+    if event_type:
+        query = query.filter(SecurityEvent.event_type == event_type)
+    return (
+        query.order_by(SecurityEvent.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
 
 
 @app.get("/me", response_model=UserOut)
