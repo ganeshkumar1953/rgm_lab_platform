@@ -123,7 +123,7 @@ class Experiment(Base):
     __tablename__ = "experiments"
 
     id = Column(Integer, primary_key=True, index=True)
-    number = Column(Integer, unique=True, index=True, nullable=False)
+    number = Column(Integer, index=True, nullable=False)
     title = Column(String, nullable=False)
     aim = Column(Text, nullable=False)
     description = Column(Text, nullable=False)
@@ -211,6 +211,9 @@ class StudentDraft(Base):
     student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     code = Column(Text, nullable=False, default="")
     result = Column(Text, nullable=False, default="")
+    last_run_code_hash = Column(String, nullable=True)
+    last_run_exit_code = Column(Integer, nullable=True)
+    last_run_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
 
@@ -234,3 +237,96 @@ class Dataset(Base):
     size_bytes = Column(Integer, nullable=False)
     sha256 = Column(String, nullable=False)
     created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class Notification(Base):
+    """In-app notification for students, faculty, and admins."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "recipient_id",
+            "dedupe_key",
+            name="uq_notification_recipient_dedupe",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    recipient_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    type = Column(String, nullable=False, index=True)
+    title = Column(String, nullable=False)
+    message = Column(Text, nullable=False)
+    related_entity_type = Column(String, nullable=True)
+    related_entity_id = Column(Integer, nullable=True)
+    dedupe_key = Column(String, nullable=True)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    read_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+
+
+class TimetableSlot(Base):
+    """Weekly timetabled lab session for a lab and batch/section."""
+
+    __tablename__ = "timetable_slots"
+    __table_args__ = (
+        CheckConstraint("day_of_week >= 0 AND day_of_week <= 6", name="ck_tt_day_of_week"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=False, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False, index=True)
+    day_of_week = Column(Integer, nullable=False, index=True)  # 0=Mon .. 6=Sun
+    start_time = Column(String, nullable=False)  # "HH:MM" 24-hour local time
+    end_time = Column(String, nullable=False)  # "HH:MM" 24-hour local time
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class Holiday(Base):
+    """College holiday date where regular timetabled labs are closed unless overridden."""
+
+    __tablename__ = "holidays"
+
+    id = Column(Integer, primary_key=True, index=True)
+    holiday_date = Column(Date, unique=True, nullable=False, index=True)
+    name = Column(String, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class SessionOverride(Base):
+    """Date-specific makeup, rescheduled, cancelled, or substitute session override."""
+
+    __tablename__ = "session_overrides"
+    __table_args__ = (
+        CheckConstraint(
+            "override_type IN ('makeup', 'rescheduled', 'cancelled')",
+            name="ck_override_type",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=False, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False, index=True)
+    override_date = Column(Date, nullable=False, index=True)
+    start_time = Column(String, nullable=False)  # "HH:MM"
+    end_time = Column(String, nullable=False)  # "HH:MM"
+    override_type = Column(String, nullable=False, default="makeup")
+    substitute_faculty_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    note = Column(String, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class ExperimentUnlock(Base):
+    """Per-section unlock state for an experiment (absent rows default to unlocked)."""
+
+    __tablename__ = "experiment_unlocks"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "batch_id", name="uq_unlock_exp_batch"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False, index=True)
+    is_unlocked = Column(Boolean, nullable=False, default=True)
+    unlocked_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)

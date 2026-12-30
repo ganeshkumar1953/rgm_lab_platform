@@ -85,11 +85,34 @@ export function fetchCurrentUser(token) {
 }
 
 /** Call POST /run to execute Python code on the backend. */
-export function runCode(token, language, code) {
+export function runCode(token, language, code, experimentId = null) {
+  const body = { language, code };
+  if (experimentId !== null) {
+    body.experiment_id = experimentId;
+  }
   return apiRequest("/run", {
     method: "POST",
     token,
-    body: { language, code },
+    body,
+  });
+}
+
+/** Call GET /student/session-status (student only). */
+export function fetchStudentSessionStatus(token) {
+  return apiRequest("/student/session-status", { token });
+}
+
+/** Call GET /experiments/{id}/draft (student only). */
+export function fetchStudentDraft(token, experimentId) {
+  return apiRequest(`/experiments/${experimentId}/draft`, { token });
+}
+
+/** Call PUT /experiments/{id}/draft (student only). */
+export function saveStudentDraft(token, experimentId, code, result) {
+  return apiRequest(`/experiments/${experimentId}/draft`, {
+    method: "PUT",
+    token,
+    body: { code, result },
   });
 }
 
@@ -146,8 +169,9 @@ export function reviewSubmission(token, submissionId, status, comment) {
 }
 
 /** Call GET /record/pdf (student only) and trigger a browser download. */
-export async function downloadRecord(token, regNo) {
-  const response = await fetch(`${API_BASE_URL}/record/pdf`, {
+export async function downloadRecord(token, regNo, labId = null) {
+  const query = labId ? `?lab_id=${labId}` : "";
+  const response = await fetch(`${API_BASE_URL}/record/pdf${query}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
 

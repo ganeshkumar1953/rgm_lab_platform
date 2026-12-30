@@ -195,7 +195,13 @@ def _draw_dotted_field(
     c.restoreState()
 
 
-def _draw_title_page(canvas, student_name: str, reg_no: str) -> None:
+def _draw_title_page(
+    canvas,
+    student_name: str,
+    reg_no: str,
+    lab_name: str = LAB_NAME,
+    semester: str = SEMESTER,
+) -> None:
     """Render Page 1: Title page (black monochrome, double-line student box)."""
     canvas.saveState()
     cx = PAGE_W / 2.0
@@ -268,9 +274,9 @@ def _draw_title_page(canvas, student_name: str, reg_no: str) -> None:
     canvas.drawString(box_x + 4, subj_y, "Subject")
     subj_label_w = canvas.stringWidth("Subject ", "Helvetica", 13.5)
     canvas.setFont("Helvetica-Bold", 14)
-    subj_size = _fit_font_size(canvas, LAB_NAME, "Helvetica-Bold", 14, box_w - subj_label_w - 8)
+    subj_size = _fit_font_size(canvas, lab_name, "Helvetica-Bold", 14, box_w - subj_label_w - 8)
     canvas.setFont("Helvetica-Bold", subj_size)
-    canvas.drawString(box_x + 4 + subj_label_w + 4, subj_y, LAB_NAME)
+    canvas.drawString(box_x + 4 + subj_label_w + 4, subj_y, lab_name)
     canvas.setStrokeColor(BLACK_INK)
     canvas.setLineWidth(0.8)
     canvas.line(box_x + 4 + subj_label_w + 2, subj_y - 4.8, box_x + box_w - 2, subj_y - 4.8)
@@ -284,7 +290,7 @@ def _draw_title_page(canvas, student_name: str, reg_no: str) -> None:
     canvas.rect(box_x + gap, box_y + gap, box_w - 2 * gap, box_h - 2 * gap, stroke=1, fill=0)
 
     # Fields inside box (exact labels from wording.txt)
-    year_and_sem = f"{YEAR} year, {SEMESTER} sem"
+    year_and_sem = f"{YEAR} year, {semester} sem"
     rows = [
         ("Name :", student_name),
         ("Branch :", BRANCH),
@@ -310,7 +316,13 @@ def _draw_title_page(canvas, student_name: str, reg_no: str) -> None:
     canvas.restoreState()
 
 
-def _draw_certificate_page(canvas, student_name: str, reg_no: str) -> None:
+def _draw_certificate_page(
+    canvas,
+    student_name: str,
+    reg_no: str,
+    lab_name: str = LAB_NAME,
+    semester: str = SEMESTER,
+) -> None:
     """Render Page 2: Certificate page (blue ink, double border, faint watermark)."""
     canvas.saveState()
 
@@ -429,7 +441,7 @@ def _draw_certificate_page(canvas, student_name: str, reg_no: str) -> None:
     t_yr = "year "
     canvas.drawString(cursor, y, t_yr)
     cursor += canvas.stringWidth(t_yr, font, size)
-    sem_label = f"{SEMESTER} sem"
+    sem_label = f"{semester} sem"
     sem_end = cursor + 68
     _draw_dotted_field(canvas, cursor, sem_end, y, sem_label, value_size=11.5)
     cursor = sem_end + 4
@@ -443,7 +455,7 @@ def _draw_certificate_page(canvas, student_name: str, reg_no: str) -> None:
     canvas.drawString(cursor, y, t_comp)
     cursor += canvas.stringWidth(t_comp, font, size)
     lab_end = cursor + 148
-    _draw_dotted_field(canvas, cursor, lab_end, y, LAB_NAME, value_size=11.5)
+    _draw_dotted_field(canvas, cursor, lab_end, y, lab_name, value_size=11.5)
     cursor = lab_end + 4
 
     t_labof = "lab of the "
@@ -693,6 +705,8 @@ def _render_pdf_pass(
     items_list: list[dict],
     page_ranges: dict[int, str],
     first_exp_doc_page: int | None,
+    lab_name: str = LAB_NAME,
+    semester: str = SEMESTER,
 ) -> tuple[bytes, dict[int, dict[str, int]]]:
     """Build the full PDF in a single ReportLab pass and return bytes plus recorded page markers."""
     tracker: dict[int, dict[str, int]] = {}
@@ -737,12 +751,12 @@ def _render_pdf_pass(
             PageTemplate(
                 id="title_page",
                 frames=[full_frame],
-                onPage=lambda c, d: _draw_title_page(c, student_name, reg_no),
+                onPage=lambda c, d: _draw_title_page(c, student_name, reg_no, lab_name, semester),
             ),
             PageTemplate(
                 id="certificate_page",
                 frames=[full_frame],
-                onPage=lambda c, d: _draw_certificate_page(c, student_name, reg_no),
+                onPage=lambda c, d: _draw_certificate_page(c, student_name, reg_no, lab_name, semester),
             ),
             PageTemplate(
                 id="index_page",
@@ -1010,6 +1024,8 @@ def build_record_pdf(
     student_name: str,
     reg_no: str,
     approved_items: Iterable[dict],
+    lab_name: str = LAB_NAME,
+    semester: str = SEMESTER,
 ) -> bytes:
     """Build the A4 PDF containing Title, Certificate, Index, and approved Experiment pages.
 
@@ -1023,11 +1039,15 @@ def build_record_pdf(
     )
 
     if not items_list:
-        pdf_bytes, _ = _render_pdf_pass(student_name, reg_no, [], {}, None)
+        pdf_bytes, _ = _render_pdf_pass(
+            student_name, reg_no, [], {}, None, lab_name=lab_name, semester=semester
+        )
         return pdf_bytes
 
     # Pass 1: measure exact start/end document pages for every experiment
-    _, tracker = _render_pdf_pass(student_name, reg_no, items_list, {}, None)
+    _, tracker = _render_pdf_pass(
+        student_name, reg_no, items_list, {}, None, lab_name=lab_name, semester=semester
+    )
     first_exp_doc_page = tracker[1]["start"]
     page_ranges = {
         idx: _format_range(
@@ -1044,5 +1064,7 @@ def build_record_pdf(
         items_list,
         page_ranges,
         first_exp_doc_page,
+        lab_name=lab_name,
+        semester=semester,
     )
     return pdf_bytes

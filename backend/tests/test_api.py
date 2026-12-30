@@ -3326,3 +3326,212 @@ def test_student_email_otc_limits_cooldown_and_security(client: TestClient, monk
         ).status_code
         == 400
     )
+
+
+def test_experiment_number_scoped_per_lab(client):
+    """Experiment number 1 can exist in multiple labs, but not twice in the same lab/batch."""
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+
+    # Create a second lab (CNS) and assign FAC001 to it
+    lab2 = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={
+            "code": "CNS99",
+            "name": "Cryptography & Network Security",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "II",
+            "academic_year": "2026-27",
+        },
+    )
+    assert lab2.status_code == 201
+    lab2_id = lab2.json()["id"]
+
+    batch = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={
+            "name": "CSE-CNS-A",
+            "branch": "CSE",
+            "year": "III",
+            "semester": "II",
+            "academic_year": "2026-27",
+        },
+    )
+    assert batch.status_code == 201
+    batch_id = batch.json()["id"]
+
+    session = client.test_session_local()
+    try:
+        fac_user = session.query(User).filter(User.reg_no == "FAC001").first()
+        fac_id = fac_user.id
+    finally:
+        session.close()
+
+    assign = client.post(
+        "/admin/assignments",
+        headers=adm,
+        json={"faculty_id": fac_id, "lab_id": lab2_id, "batch_id": batch_id},
+    )
+    assert assign.status_code == 201
+
+    # Lab 1 already has Experiment 1; Lab 2 can also create Experiment 1
+    exp_cns = client.post(
+        "/experiments",
+        headers=fac,
+        json={
+            "number": 1,
+            "title": "Caesar Cipher",
+            "aim": "Implement Caesar cipher",
+            "description": "Encrypt and decrypt text",
+            "algorithm": "Shift letters by key",
+            "experiment_date": "2026-12-17",
+            "lab_id": lab2_id,
+            "batch_id": batch_id,
+        },
+    )
+    assert exp_cns.status_code == 201
+
+    # Duplicate Experiment 1 in the same (lab_id, batch_id) is still rejected
+    dup = client.post(
+        "/experiments",
+        headers=fac,
+        json={
+            "number": 1,
+            "title": "Duplicate",
+            "aim": "Dup",
+            "description": "Dup",
+            "algorithm": "Dup",
+            "experiment_date": "2026-12-17",
+            "lab_id": lab2_id,
+            "batch_id": batch_id,
+        },
+    )
+    assert dup.status_code == 400
+    assert "already exists" in dup.json()["detail"]
+
+
+def test_slice3_timetable_unlocks_error_free_submit_lock_and_record_pdf(client, monkeypatch):
+    """Verify Slice 3: timetable/holiday gating, unlocks, error-free run before submit, approved lock, and all-approved dynamic PDF."""
+    from datetime import datetime, timedelta
+    import main as main_mod
+
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    lab_id = info["lab"]["id"]
+    batch_id = info["batch"]["id"]
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    # Create 2 experiments in this lab
+    exps = client.get("/experiments", headers=adm).json()
+    exp1_id = exps[0]["id"]
+    _scope_experiment(client, exp1_id, lab_id, batch_id)
+    assert client.patch(f"/experiments/{exp1_id}", headers=fac, json={"experiment_date": "2026-12-17"}).status_code == 200
+
+    exp2 = client.post(
+        "/experiments",
+        headers=fac,
+        json={
+            "number": 2,
+            "title": "Exp Two",
+            "aim": "Aim 2",
+            "description": "Desc 2",
+            "algorithm": "Alg 2",
+            "experiment_date": "2026-12-18",
+            "lab_id": lab_id,
+            "batch_id": batch_id,
+        },
+    )
+    assert exp2.status_code == 201
+    exp2_id = exp2.json()["id"]
+
+    # 1. Unlock/lock filtering: locking exp2 hides it from the student
+    assert client.put(f"/experiments/{exp2_id}/unlock", headers=fac, json={"batch_id": batch_id, "is_unlocked": False}).status_code == 200
+    assert [e["id"] for e in client.get("/experiments", headers=stu).json()] == [exp1_id]
+    assert client.get(f"/experiments/{exp2_id}", headers=stu).status_code == 403
+    assert client.put(f"/experiments/{exp2_id}/unlock", headers=fac, json={"batch_id": batch_id, "is_unlocked": True}).status_code == 200
+    assert len(client.get("/experiments", headers=stu).json()) == 2
+
+    # 2. Timetable gating: active slot opens lab and returns period_end_at; holiday closes it
+    now_local = datetime.now()
+    start_dt = (now_local - timedelta(minutes=10)).strftime("%H:%M")
+    end_dt = (now_local + timedelta(minutes=50)).strftime("%H:%M")
+    if end_dt <= start_dt:
+        start_dt, end_dt = "00:00", "23:59"
+    tt = client.post(
+        "/admin/timetable",
+        headers=adm,
+        json={
+            "lab_id": lab_id,
+            "batch_id": batch_id,
+            "day_of_week": now_local.weekday(),
+            "start_time": start_dt,
+            "end_time": end_dt,
+        },
+    )
+    assert tt.status_code == 201
+    sess = client.get("/student/session-status", headers=stu).json()
+    assert sess["timetable_configured"] is True
+    assert len(sess["open_labs"]) == 1
+    assert sess["period_end_at"] is not None
+
+    hol = client.post(
+        "/admin/holidays",
+        headers=adm,
+        json={"holiday_date": now_local.date().isoformat(), "name": "Test Holiday"},
+    )
+    assert hol.status_code == 201
+    sess_hol = client.get("/student/session-status", headers=stu).json()
+    assert sess_hol["is_holiday"] is True
+    assert sess_hol["open_labs"] == []
+    assert client.get("/experiments", headers=stu).json() == []
+
+    # Remove holiday so lab is open again
+    session = client.test_session_local()
+    try:
+        from models import Holiday
+        session.query(Holiday).delete()
+        session.commit()
+    finally:
+        session.close()
+
+    # 3. Error-free run required before submit (mock queue execution so test works without Docker)
+    async def _fake_exec(request, user_id, code, dataset_mounts=None):
+        if "raise" in code:
+            return {"stdout": "", "stderr": "RuntimeError", "exit_code": 1}
+        return {"stdout": "ok\n", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(main_mod, "_execute_via_queue", _fake_exec)
+
+    r_bad = client.post("/run", headers=stu, json={"language": "python", "code": "raise ValueError()", "experiment_id": exp1_id})
+    assert r_bad.status_code == 200 and r_bad.json()["exit_code"] == 1
+    sub_fail = client.post(f"/experiments/{exp1_id}/submit", headers=stu, json={"code": "raise ValueError()", "result": "bad"})
+    assert sub_fail.status_code == 400
+
+    r_ok = client.post("/run", headers=stu, json={"language": "python", "code": "print('ok')", "experiment_id": exp1_id})
+    assert r_ok.status_code == 200 and r_ok.json()["exit_code"] == 0
+    sub1 = client.post(f"/experiments/{exp1_id}/submit", headers=stu, json={"code": "print('ok')", "result": "done"})
+    assert sub1.status_code == 200
+    assert client.patch(f"/submissions/{sub1.json()['id']}/review", headers=fac, json={"status": "approved", "comment": "ok"}).status_code == 200
+
+    # 4. Approved submission is locked (cannot edit draft or resubmit)
+    assert client.put(f"/experiments/{exp1_id}/draft", headers=stu, json={"code": "print(2)", "result": "edit"}).status_code == 400
+    assert client.post(f"/experiments/{exp1_id}/submit", headers=stu, json={"code": "print(2)", "result": "edit"}).status_code == 400
+
+    # 5. Record PDF blocked until ALL experiments in the lab are approved
+    pdf_partial = client.get(f"/record/pdf?lab_id={lab_id}", headers=stu)
+    assert pdf_partial.status_code == 400
+    assert "all experiments" in pdf_partial.json()["detail"].lower()
+
+    assert client.post("/run", headers=stu, json={"language": "python", "code": "print('2')", "experiment_id": exp2_id}).status_code == 200
+    sub2 = client.post(f"/experiments/{exp2_id}/submit", headers=stu, json={"code": "print('2')", "result": "done2"})
+    assert sub2.status_code == 200
+    assert client.patch(f"/submissions/{sub2.json()['id']}/review", headers=fac, json={"status": "approved", "comment": "ok"}).status_code == 200
+
+    pdf_ok = client.get(f"/record/pdf?lab_id={lab_id}", headers=stu)
+    assert pdf_ok.status_code == 200
+    assert pdf_ok.content.startswith(b"%PDF")

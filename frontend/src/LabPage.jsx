@@ -2,7 +2,13 @@ import { useEffect, useState } from "react";
 import Editor, { loader } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import editorWorker from "monaco-editor/editor/editor.worker?worker";
-import { TOKEN_KEY, runCode, submitExperiment } from "./api.js";
+import {
+  TOKEN_KEY,
+  fetchStudentDraft,
+  runCode,
+  saveStudentDraft,
+  submitExperiment,
+} from "./api.js";
 
 // Bundle Monaco locally with Vite so it works without external CDN access
 self.MonacoEnvironment = {
@@ -34,6 +40,11 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
   const [code, setCode] = useState(initialSub?.code ?? DEFAULT_CODE);
   const [resultText, setResultText] = useState(initialSub?.result ?? "");
   const [submission, setSubmission] = useState(initialSub);
+  const [lastPassedCode, setLastPassedCode] = useState(
+    initialSub && initialSub.exit_code === 0 ? initialSub.code : null
+  );
+  const [draftStatus, setDraftStatus] = useState("");
+  const [draftLoaded, setDraftLoaded] = useState(false);
   const [running, setRunning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [output, setOutput] = useState(
@@ -47,6 +58,49 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
   );
   const [requestError, setRequestError] = useState("");
   const [toast, setToast] = useState(null); // { type: "success" | "error", message: string }
+
+  const currentStatus = submission?.status ?? "not_started";
+  const isApproved = currentStatus === "approved";
+
+  // Load saved private draft on mount (when submission is not approved/locked)
+  useEffect(() => {
+    let active = true;
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token || isApproved) {
+      setDraftLoaded(true);
+      return;
+    }
+    fetchStudentDraft(token, experiment.id)
+      .then((draft) => {
+        if (!active || !draft) return;
+        if (draft.code) setCode(draft.code);
+        if (draft.result) setResultText(draft.result);
+        if (draft.last_run_exit_code === 0 && draft.code) {
+          setLastPassedCode(draft.code);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setDraftLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [experiment.id, isApproved]);
+
+  // Debounced autosave of code and result (disabled when approved)
+  useEffect(() => {
+    if (!draftLoaded || isApproved) return;
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    setDraftStatus("Saving...");
+    const timer = setTimeout(() => {
+      saveStudentDraft(token, experiment.id, code, resultText)
+        .then(() => setDraftStatus("Draft saved"))
+        .catch(() => setDraftStatus("Autosave failed"));
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [code, resultText, draftLoaded, isApproved, experiment.id]);
 
   // Auto-hide the toast notification after 4 seconds
   useEffect(() => {
@@ -67,9 +121,15 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
     setOutput(null);
 
     try {
-      const res = await runCode(token, "python", code);
+      const res = await runCode(token, "python", code, experiment.id);
       setOutput(res);
+      if (res.exit_code === 0) {
+        setLastPassedCode(code);
+      } else {
+        setLastPassedCode(null);
+      }
     } catch (err) {
+      setLastPassedCode(null);
       setRequestError(err.message);
     } finally {
       setRunning(false);
@@ -82,8 +142,19 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
       setToast({ type: "error", message: "Session expired. Please log in again." });
       return;
     }
+    if (isApproved) {
+      setToast({ type: "error", message: "Approved submission is locked." });
+      return;
+    }
     if (!code.trim()) {
       setToast({ type: "error", message: "Please write your Python code before submitting." });
+      return;
+    }
+    if (lastPassedCode !== code) {
+      setToast({
+        type: "error",
+        message: "Run your current code without errors before submitting.",
+      });
       return;
     }
     if (!resultText.trim()) {
@@ -118,7 +189,6 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
     }
   }
 
-  const currentStatus = submission?.status ?? "not_started";
   const busy = running || submitting;
 
   return (
@@ -192,13 +262,20 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
         {/* Right side: Monaco editor, output panel, result input, and Submit */}
         <section className="workspace-panel">
           <div className="lab-toolbar">
-            <span className="lang-label">Python</span>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+              <span className="lang-label">Python</span>
+              {isApproved ? (
+                <span className="muted-sm">Approved &amp; Locked</span>
+              ) : (
+                draftStatus && <span className="muted-sm">{draftStatus}</span>
+              )}
+            </div>
             <div className="toolbar-actions">
               <button
                 type="button"
                 className="run-btn"
                 onClick={handleRun}
-                disabled={busy}
+                disabled={busy || isApproved}
               >
                 {running ? "Running..." : "Run"}
               </button>
@@ -206,13 +283,15 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
                 type="button"
                 className="submit-btn"
                 onClick={handleSubmit}
-                disabled={busy}
+                disabled={busy || isApproved}
               >
-                {submitting
-                  ? "Submitting..."
-                  : submission
-                    ? "Resubmit"
-                    : "Submit"}
+                {isApproved
+                  ? "Approved & Locked"
+                  : submitting
+                    ? "Submitting..."
+                    : submission
+                      ? "Resubmit"
+                      : "Submit"}
               </button>
             </div>
           </div>
@@ -223,12 +302,15 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
               defaultLanguage="python"
               theme="vs-dark"
               value={code}
-              onChange={(value) => setCode(value ?? "")}
+              onChange={(value) => {
+                if (!isApproved) setCode(value ?? "");
+              }}
               options={{
                 fontSize: 14,
                 minimap: { enabled: false },
                 scrollBeyondLastLine: false,
                 automaticLayout: true,
+                readOnly: isApproved,
               }}
             />
           </div>
@@ -285,6 +367,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
               rows={3}
               value={resultText}
               onChange={(e) => setResultText(e.target.value)}
+              readOnly={isApproved}
               placeholder="Write your observed result and conclusion here..."
             />
           </div>

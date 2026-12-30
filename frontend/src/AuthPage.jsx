@@ -166,9 +166,19 @@ export default function AuthPage({ onAuthenticated }) {
     setError("");
     setNotice("");
 
+    if (!identifier.trim()) {
+      setError("Enter your registration number, college email, or faculty contact.");
+      return;
+    }
+    if (code.trim().length < 4) {
+      setError("Enter the one-time code.");
+      return;
+    }
+
     const checks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
     if (!checks.allValid) {
-      setError("Please satisfy all strong-password requirements before continuing.");
+      const failing = checks.items.filter((i) => !i.ok).map((i) => i.label);
+      setError(`Password requirements not met: ${failing.join("; ")}.`);
       return;
     }
 
@@ -194,9 +204,15 @@ export default function AuthPage({ onAuthenticated }) {
     setError("");
     setNotice("");
 
+    if (!currentPassword) {
+      setError("Enter your current temporary password.");
+      return;
+    }
+
     const checks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
     if (!checks.allValid) {
-      setError("Please satisfy all strong-password requirements before continuing.");
+      const failing = checks.items.filter((i) => !i.ok).map((i) => i.label);
+      setError(`Password requirements not met: ${failing.join("; ")}.`);
       return;
     }
 
@@ -371,7 +387,7 @@ export default function AuthPage({ onAuthenticated }) {
 
             <button
               type="submit"
-              disabled={submitting || !currentPassword || !pwChecks.allValid}
+              disabled={submitting}
             >
               {submitting ? "Updating Password..." : "Update Password"}
             </button>
@@ -425,7 +441,7 @@ export default function AuthPage({ onAuthenticated }) {
                 type="button"
                 className="pw-toggle-btn"
                 onClick={handleGenerateOtc}
-                disabled={sendingOtc || otcCooldown > 0 || !identifier.trim()}
+                disabled={sendingOtc || otcCooldown > 0}
                 title="Send a 10-minute OTC to <reg_no>@rgmcet.edu.in"
               >
                 {sendingOtc
@@ -504,12 +520,7 @@ export default function AuthPage({ onAuthenticated }) {
 
           <button
             type="submit"
-            disabled={
-              submitting ||
-              !identifier.trim() ||
-              code.trim().length < 4 ||
-              !pwChecks.allValid
-            }
+            disabled={submitting}
           >
             {submitting
               ? isActivate

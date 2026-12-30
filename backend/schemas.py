@@ -64,6 +64,7 @@ class RunCodeRequest(BaseModel):
     language: Literal["python"]
     code: str = Field(..., max_length=MAX_CODE_CHARS)
     dataset_ids: list[int] = Field(default_factory=list, max_length=20)
+    experiment_id: Optional[int] = Field(default=None, ge=1)
 
 
 class RunCodeResponse(BaseModel):
@@ -95,6 +96,45 @@ class QueueStatusOut(BaseModel):
     max_concurrent: int
     max_queue_size: int
     max_active_per_user: int
+
+
+class NotificationOut(BaseModel):
+    """In-app notification representation."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    recipient_id: int
+    type: str
+    title: str
+    message: str
+    related_entity_type: Optional[str] = None
+    related_entity_id: Optional[int] = None
+    is_read: bool
+    read_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class NotificationListOut(BaseModel):
+    """Paginated notification list with total and unread counts."""
+
+    items: list[NotificationOut]
+    total: int
+    unread_count: int
+    limit: int
+    offset: int
+
+
+class UnreadCountOut(BaseModel):
+    """Unread notification count."""
+
+    unread_count: int
+
+
+class MarkAllReadOut(BaseModel):
+    """Result of marking all notifications as read."""
+
+    marked_count: int
 
 
 class ExperimentCreate(BaseModel):
@@ -511,3 +551,75 @@ class AllocationPdfApplyResponse(BaseModel):
     enrollments_skipped: int
     failed_count: int
     records: list[AllocationPdfApplyRecordOut]
+
+
+class OpenLabSlotOut(BaseModel):
+    """Currently open timetabled lab session for a student."""
+
+    lab_id: int
+    lab_code: str
+    lab_name: str
+    batch_id: int
+    batch_name: str
+    start_time: str
+    end_time: str
+    period_end_at: str
+
+
+class StudentSessionStatusOut(BaseModel):
+    """Active lab session status and period-end timestamp for student auto-logout."""
+
+    timetable_configured: bool
+    is_holiday: bool
+    holiday_name: Optional[str] = None
+    open_labs: list[OpenLabSlotOut]
+    period_end_at: Optional[str] = None
+    server_time: str
+
+
+class TimetableSlotCreate(BaseModel):
+    """Admin payload to create a weekly timetable slot."""
+
+    lab_id: int = Field(..., ge=1)
+    batch_id: int = Field(..., ge=1)
+    day_of_week: int = Field(..., ge=0, le=6)
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+
+
+class TimetableSlotOut(BaseModel):
+    """Timetable slot response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lab_id: int
+    batch_id: int
+    day_of_week: int
+    start_time: str
+    end_time: str
+    is_active: bool
+
+
+class HolidayCreate(BaseModel):
+    """Admin payload to create a holiday date."""
+
+    holiday_date: date
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+class HolidayOut(BaseModel):
+    """Holiday response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    holiday_date: date
+    name: str
+
+
+class ExperimentUnlockUpdate(BaseModel):
+    """Payload to lock or unlock an experiment for a batch."""
+
+    batch_id: int = Field(..., ge=1)
+    is_unlocked: bool

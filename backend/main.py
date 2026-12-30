@@ -1,6 +1,8 @@
 """FastAPI entry point for auth, Python code runner, experiments, and submissions."""
 
 import asyncio
+from datetime import datetime, time as dt_time
+import hashlib
 import re
 import threading
 import time
@@ -10,6 +12,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from allocation_pdf import apply_allocation_mappings, preview_allocation_pdf
@@ -87,12 +90,16 @@ from models import (
     Batch,
     Dataset,
     Experiment,
+    ExperimentUnlock,
     FacultyAssignment,
+    Holiday,
     Lab,
+    SessionOverride,
     StudentDraft,
     StudentEnrollment,
     Submission,
     SubmissionVersion,
+    TimetableSlot,
     User,
     utc_now,
 )
@@ -119,15 +126,19 @@ from schemas import (
     ExperimentDetailOut,
     ExperimentScopeUpdate,
     ExperimentSummaryOut,
+    ExperimentUnlockUpdate,
     FacultyAssignmentCreate,
     FacultyAssignmentOut,
     FacultyAssignmentUpdate,
     FacultySubmissionOut,
+    HolidayCreate,
+    HolidayOut,
     JobStatusOut,
     LabCreate,
     LabOut,
     LabUpdate,
     LoginRequest,
+    OpenLabSlotOut,
     QueueStatusOut,
     RosterImportResponse,
     RunCodeRequest,
@@ -135,10 +146,13 @@ from schemas import (
     StudentEnrollmentCreate,
     StudentEnrollmentOut,
     StudentEnrollmentUpdate,
+    StudentSessionStatusOut,
     SubmissionCreate,
     SubmissionOut,
     SubmissionReviewRequest,
     SubmissionVersionOut,
+    TimetableSlotCreate,
+    TimetableSlotOut,
     TokenResponse,
     UserOut,
 )
@@ -254,6 +268,32 @@ def _migrate_db() -> None:
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_experiments_batch_id ON experiments (batch_id)")
         )
+        idx_row = conn.execute(
+            text(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ix_experiments_number'"
+            )
+        ).fetchone()
+        if idx_row and idx_row[0] and "UNIQUE" in idx_row[0].upper():
+            conn.execute(text("DROP INDEX ix_experiments_number"))
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_experiments_number ON experiments (number)")
+        )
+
+        draft_cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(student_drafts)"))
+        ]
+        if "last_run_code_hash" not in draft_cols:
+            conn.execute(
+                text("ALTER TABLE student_drafts ADD COLUMN last_run_code_hash VARCHAR")
+            )
+        if "last_run_exit_code" not in draft_cols:
+            conn.execute(
+                text("ALTER TABLE student_drafts ADD COLUMN last_run_exit_code INTEGER")
+            )
+        if "last_run_at" not in draft_cols:
+            conn.execute(
+                text("ALTER TABLE student_drafts ADD COLUMN last_run_at DATETIME")
+            )
 
         # Rename legacy demo student IDs to college-style register numbers in place
         for old_reg, new_reg in (("STU001", "24091A0579"), ("STU002", "24091A0580")):
@@ -466,16 +506,200 @@ def _can_faculty_access_experiment(db: Session, faculty_id: int, exp: Experiment
     return (exp.lab_id, exp.batch_id) in _get_faculty_lab_batch_pairs(db, faculty_id)
 
 
+def _is_experiment_unlocked_for_student(
+    db: Session, student_id: int, exp: Experiment
+) -> bool:
+    """Return True if the experiment is unlocked for the student's relevant batch(es)."""
+    student_batches = _get_student_batch_ids(db, student_id)
+    if exp.batch_id is not None:
+        row = (
+            db.query(ExperimentUnlock)
+            .filter(
+                ExperimentUnlock.experiment_id == exp.id,
+                ExperimentUnlock.batch_id == exp.batch_id,
+            )
+            .first()
+        )
+        return True if row is None else bool(row.is_unlocked)
+
+    if not student_batches:
+        return True
+    rows = (
+        db.query(ExperimentUnlock)
+        .filter(
+            ExperimentUnlock.experiment_id == exp.id,
+            ExperimentUnlock.batch_id.in_(student_batches),
+        )
+        .all()
+    )
+    if not rows:
+        return True
+    return any(bool(r.is_unlocked) for r in rows)
+
+
+def _get_student_session_status(
+    db: Session, student_id: int, now_local: Optional[datetime] = None
+) -> dict:
+    """Resolve currently open timetabled lab(s) and period-end timestamp for a student."""
+    now = now_local or datetime.now()
+    today = now.date()
+    hhmm = now.strftime("%H:%M")
+
+    enrollments = (
+        db.query(StudentEnrollment, Batch)
+        .join(Batch, StudentEnrollment.batch_id == Batch.id)
+        .filter(
+            StudentEnrollment.student_id == student_id,
+            StudentEnrollment.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .all()
+    )
+    enrolled_batch_ids = [b.id for _, b in enrollments]
+    batch_by_id = {b.id: b for _, b in enrollments}
+
+    if not enrolled_batch_ids:
+        return {
+            "timetable_configured": False,
+            "is_holiday": False,
+            "holiday_name": None,
+            "open_labs": [],
+            "period_end_at": None,
+            "server_time": now.isoformat(),
+        }
+
+    all_slots = (
+        db.query(TimetableSlot)
+        .filter(
+            TimetableSlot.batch_id.in_(enrolled_batch_ids),
+            TimetableSlot.is_active.is_(True),
+        )
+        .all()
+    )
+    all_overrides = (
+        db.query(SessionOverride)
+        .filter(SessionOverride.batch_id.in_(enrolled_batch_ids))
+        .all()
+    )
+
+    if not all_slots and not all_overrides:
+        return {
+            "timetable_configured": False,
+            "is_holiday": False,
+            "holiday_name": None,
+            "open_labs": [],
+            "period_end_at": None,
+            "server_time": now.isoformat(),
+        }
+
+    holiday = db.query(Holiday).filter(Holiday.holiday_date == today).first()
+    is_holiday = holiday is not None
+    holiday_name = holiday.name if holiday else None
+
+    student_lab_ids = _get_student_lab_ids(db, student_id)
+    active_labs = {
+        lab.id: lab
+        for lab in db.query(Lab).filter(Lab.is_active.is_(True)).all()
+    }
+
+    today_overrides = [ov for ov in all_overrides if ov.override_date == today]
+    cancelled_or_rescheduled = {
+        (ov.lab_id, ov.batch_id)
+        for ov in today_overrides
+        if ov.override_type in ("cancelled", "rescheduled")
+    }
+
+    open_slots_map: dict[tuple[int, int], dict] = {}
+
+    # Makeup / rescheduled overrides open the session even on holidays
+    for ov in today_overrides:
+        if ov.override_type not in ("makeup", "rescheduled"):
+            continue
+        if ov.lab_id not in active_labs or ov.lab_id not in student_lab_ids:
+            continue
+        if ov.start_time <= hhmm < ov.end_time:
+            lab = active_labs[ov.lab_id]
+            batch = batch_by_id[ov.batch_id]
+            end_dt = datetime.combine(today, dt_time.fromisoformat(ov.end_time))
+            open_slots_map[(ov.lab_id, ov.batch_id)] = {
+                "lab_id": lab.id,
+                "lab_code": lab.code,
+                "lab_name": lab.name,
+                "batch_id": batch.id,
+                "batch_name": batch.name,
+                "start_time": ov.start_time,
+                "end_time": ov.end_time,
+                "period_end_at": end_dt.isoformat(),
+            }
+
+    if not is_holiday:
+        for slot in all_slots:
+            if slot.day_of_week != now.weekday():
+                continue
+            if (slot.lab_id, slot.batch_id) in cancelled_or_rescheduled:
+                continue
+            if slot.lab_id not in active_labs or slot.lab_id not in student_lab_ids:
+                continue
+            if slot.start_time <= hhmm < slot.end_time:
+                lab = active_labs[slot.lab_id]
+                batch = batch_by_id[slot.batch_id]
+                end_dt = datetime.combine(today, dt_time.fromisoformat(slot.end_time))
+                open_slots_map.setdefault(
+                    (slot.lab_id, slot.batch_id),
+                    {
+                        "lab_id": lab.id,
+                        "lab_code": lab.code,
+                        "lab_name": lab.name,
+                        "batch_id": batch.id,
+                        "batch_name": batch.name,
+                        "start_time": slot.start_time,
+                        "end_time": slot.end_time,
+                        "period_end_at": end_dt.isoformat(),
+                    },
+                )
+
+    open_labs = sorted(
+        open_slots_map.values(),
+        key=lambda item: (item["period_end_at"], item["lab_id"]),
+    )
+    period_end_at = open_labs[0]["period_end_at"] if open_labs else None
+    return {
+        "timetable_configured": True,
+        "is_holiday": is_holiday,
+        "holiday_name": holiday_name,
+        "open_labs": open_labs,
+        "period_end_at": period_end_at,
+        "server_time": now.isoformat(),
+    }
+
+
 def _can_student_access_experiment(db: Session, student_id: int, exp: Experiment) -> bool:
-    """Return True if the experiment is scoped to an active batch/lab for this student (or shared on their lab)."""
+    """Return True if the experiment is scoped, unlocked, and in an open timetabled lab for this student."""
     if exp.lab_id is None:
         return False
     if exp.batch_id is None:
-        return exp.lab_id in _get_student_lab_ids(db, student_id)
-    if exp.batch_id not in _get_student_batch_ids(db, student_id):
+        if exp.lab_id not in _get_student_lab_ids(db, student_id):
+            return False
+    else:
+        if exp.batch_id not in _get_student_batch_ids(db, student_id):
+            return False
+        lab = db.query(Lab).filter(Lab.id == exp.lab_id).first()
+        if lab is None or not lab.is_active:
+            return False
+
+    if not _is_experiment_unlocked_for_student(db, student_id, exp):
         return False
-    lab = db.query(Lab).filter(Lab.id == exp.lab_id).first()
-    return lab is not None and lab.is_active
+
+    session_info = _get_student_session_status(db, student_id)
+    if session_info["timetable_configured"]:
+        open_lab_ids = {s["lab_id"] for s in session_info["open_labs"]}
+        if exp.lab_id not in open_lab_ids:
+            return False
+        if exp.batch_id is not None:
+            open_pairs = {(s["lab_id"], s["batch_id"]) for s in session_info["open_labs"]}
+            if (exp.lab_id, exp.batch_id) not in open_pairs:
+                return False
+    return True
 
 
 def _validate_experiment_scope(
@@ -1432,6 +1656,9 @@ async def run_code(
     db: Session = Depends(get_db),
 ):
     """Run Python code inside the isolated Docker sandbox via the bounded queue."""
+    if payload.experiment_id is not None and current_user.role == "student":
+        _get_accessible_experiment_for_student(db, payload.experiment_id, current_user.id)
+
     dataset_mounts = _resolve_dataset_mounts(db, current_user, payload.dataset_ids)
     result = await _execute_via_queue(
         request=request,
@@ -1439,7 +1666,47 @@ async def run_code(
         code=payload.code,
         dataset_mounts=dataset_mounts,
     )
+
+    if payload.experiment_id is not None and current_user.role == "student":
+        code_hash = hashlib.sha256(payload.code.encode("utf-8")).hexdigest()
+        now = utc_now()
+        draft = (
+            db.query(StudentDraft)
+            .filter(
+                StudentDraft.experiment_id == payload.experiment_id,
+                StudentDraft.student_id == current_user.id,
+            )
+            .first()
+        )
+        if draft is None:
+            draft = StudentDraft(
+                experiment_id=payload.experiment_id,
+                student_id=current_user.id,
+                code=payload.code,
+                result="",
+                last_run_code_hash=code_hash,
+                last_run_exit_code=result["exit_code"],
+                last_run_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(draft)
+        else:
+            draft.last_run_code_hash = code_hash
+            draft.last_run_exit_code = result["exit_code"]
+            draft.last_run_at = now
+        db.commit()
+
     return RunCodeResponse(**result)
+
+
+@app.get("/student/session-status", response_model=StudentSessionStatusOut)
+def get_student_session_status(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    """Return active timetabled lab sessions and period-end time for the student."""
+    return StudentSessionStatusOut(**_get_student_session_status(db, student.id))
 
 
 @app.get("/queue/status", response_model=QueueStatusOut)
@@ -1530,18 +1797,10 @@ def list_experiments(
     items: list[ExperimentSummaryOut] = []
 
     if current_user.role == "student":
-        batch_ids = _get_student_batch_ids(db, current_user.id)
-        active_lab_ids = _get_active_lab_ids(db)
-        student_lab_ids = _get_student_lab_ids(db, current_user.id)
         visible_exps = [
             exp
             for exp in experiments
-            if exp.lab_id is not None
-            and exp.lab_id in active_lab_ids
-            and (
-                (exp.batch_id is None and exp.lab_id in student_lab_ids)
-                or (exp.batch_id is not None and exp.batch_id in batch_ids)
-            )
+            if _can_student_access_experiment(db, current_user.id, exp)
         ]
         own_subs = (
             db.query(Submission)
@@ -1755,11 +2014,20 @@ def create_experiment(
                 detail="You can only create experiments for your assigned labs and batches",
             )
 
-    existing = (
-        db.query(Experiment)
-        .filter(Experiment.number == payload.number)
-        .first()
+    dup_query = db.query(Experiment).filter(
+        Experiment.number == payload.number,
+        Experiment.lab_id == resolved_lab_id,
     )
+    if resolved_batch_id is None:
+        dup_query = dup_query.filter(Experiment.batch_id.is_(None))
+    else:
+        dup_query = dup_query.filter(
+            or_(
+                Experiment.batch_id == resolved_batch_id,
+                Experiment.batch_id.is_(None),
+            )
+        )
+    existing = dup_query.first()
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1886,6 +2154,19 @@ def save_student_draft(
 ):
     """Create or update the logged-in student's private draft (autosave-friendly)."""
     exp = _get_accessible_experiment_for_student(db, experiment_id, student.id)
+    existing_sub = (
+        db.query(Submission)
+        .filter(
+            Submission.experiment_id == exp.id,
+            Submission.student_id == student.id,
+        )
+        .first()
+    )
+    if existing_sub is not None and existing_sub.status == "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approved submission is locked and cannot be edited.",
+        )
     now = utc_now()
     draft = (
         db.query(StudentDraft)
@@ -2197,6 +2478,36 @@ async def submit_experiment(
             detail="You can only submit to experiments in your enrolled batches",
         )
 
+    existing_sub = (
+        db.query(Submission)
+        .filter(
+            Submission.experiment_id == exp.id,
+            Submission.student_id == student.id,
+        )
+        .first()
+    )
+    if existing_sub is not None and existing_sub.status == "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approved submission is locked and cannot be edited.",
+        )
+
+    draft = (
+        db.query(StudentDraft)
+        .filter(
+            StudentDraft.experiment_id == exp.id,
+            StudentDraft.student_id == student.id,
+        )
+        .first()
+    )
+    if draft is not None and draft.last_run_exit_code is not None:
+        code_hash = hashlib.sha256(payload.code.encode("utf-8")).hexdigest()
+        if draft.last_run_code_hash != code_hash or draft.last_run_exit_code != 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Run your current code without errors before submitting.",
+            )
+
     dataset_mounts = _resolve_dataset_mounts(
         db, student, payload.dataset_ids, experiment_id=exp.id
     )
@@ -2208,6 +2519,11 @@ async def submit_experiment(
         code=payload.code,
         dataset_mounts=dataset_mounts,
     )
+    if run_result["exit_code"] != 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Code execution failed (non-zero exit code). Fix errors and run again before submitting.",
+        )
     now = utc_now()
 
     sub = (
@@ -2540,12 +2856,33 @@ def _build_student_record_pdf_response(
     student: User,
     db: Session,
     allowed_pairs: Optional[set[tuple[int, int]]] = None,
+    lab_id: Optional[int] = None,
 ) -> Response:
     """Build and return the A4 lab record PDF response for a specific student."""
     student_batch_ids = _get_student_batch_ids(db, student.id)
     student_lab_ids = _get_student_lab_ids(db, student.id)
     active_lab_ids = _get_active_lab_ids(db)
     allowed_labs = {l for l, _ in allowed_pairs} if allowed_pairs is not None else None
+
+    def _in_scope(exp: Experiment) -> bool:
+        return (
+            exp.lab_id is not None
+            and exp.lab_id in active_lab_ids
+            and (
+                (
+                    exp.batch_id is None
+                    and exp.lab_id in student_lab_ids
+                    and (allowed_labs is None or exp.lab_id in allowed_labs)
+                )
+                or (
+                    exp.batch_id is not None
+                    and exp.batch_id in student_batch_ids
+                    and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
+                )
+            )
+            and _is_experiment_unlocked_for_student(db, student.id, exp)
+        )
+
     all_rows = (
         db.query(Submission, Experiment)
         .join(Experiment, Submission.experiment_id == Experiment.id)
@@ -2557,29 +2894,33 @@ def _build_student_record_pdf_response(
         .all()
     )
     # Exclude legacy unscoped experiments and anything outside the caller's scope
-    rows = [
-        (sub, exp)
-        for sub, exp in all_rows
-        if exp.lab_id is not None
-        and exp.lab_id in active_lab_ids
-        and (
-            (
-                exp.batch_id is None
-                and exp.lab_id in student_lab_ids
-                and (allowed_labs is None or exp.lab_id in allowed_labs)
-            )
-            or (
-                exp.batch_id is not None
-                and exp.batch_id in student_batch_ids
-                and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
-            )
-        )
-    ]
+    rows = [(sub, exp) for sub, exp in all_rows if _in_scope(exp)]
+    if lab_id is not None:
+        rows = [(sub, exp) for sub, exp in rows if exp.lab_id == lab_id]
 
     if not rows:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="At least one approved experiment is required to download your record.",
+        )
+
+    target_lab_id = lab_id if lab_id is not None else rows[0][1].lab_id
+    rows = [(sub, exp) for sub, exp in rows if exp.lab_id == target_lab_id]
+
+    # Require ALL experiments in the target lab to be approved before record download
+    lab_exps = [
+        exp
+        for exp in db.query(Experiment)
+        .filter(Experiment.lab_id == target_lab_id)
+        .order_by(Experiment.number.asc())
+        .all()
+        if _in_scope(exp)
+    ]
+    approved_exp_ids = {exp.id for _, exp in rows}
+    if any(exp.id not in approved_exp_ids for exp in lab_exps):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="All experiments in the lab must be approved before downloading your record.",
         )
 
     missing_dates = [
@@ -2622,10 +2963,16 @@ def _build_student_record_pdf_response(
                 "experiment_date": exp.experiment_date,
             }
         )
+    target_lab = db.query(Lab).filter(Lab.id == target_lab_id).first()
+    pdf_kwargs = {}
+    if target_lab is not None:
+        pdf_kwargs["lab_name"] = target_lab.name
+        pdf_kwargs["semester"] = target_lab.semester
     pdf_bytes = build_record_pdf(
         student_name=student.name,
         reg_no=student.reg_no,
         approved_items=approved_items,
+        **pdf_kwargs,
     )
     safe_reg = re.sub(r"[^A-Za-z0-9_-]+", "_", student.reg_no).strip("_") or "student"
     filename = f"lab_record_{safe_reg}.pdf"
@@ -2638,11 +2985,12 @@ def _build_student_record_pdf_response(
 
 @app.get("/record/pdf")
 def download_record_pdf(
+    lab_id: Optional[int] = Query(default=None, ge=1),
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
     """Generate and return the logged-in student's A4 lab record PDF."""
-    return _build_student_record_pdf_response(student, db)
+    return _build_student_record_pdf_response(student, db, lab_id=lab_id)
 
 
 @app.get("/students/{student_id}/record/pdf")
@@ -3519,3 +3867,120 @@ def admin_apply_allocation_pdf(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+# --- Slice 3: Experiment Unlocks, Timetable & Holidays ---
+
+
+@app.put("/experiments/{experiment_id}/unlock")
+def set_experiment_unlock(
+    experiment_id: int,
+    payload: ExperimentUnlockUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Lock or unlock an experiment for a specific batch (faculty or admin)."""
+    if current_user.role not in ("faculty", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Faculty or admin access required",
+        )
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if exp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Experiment not found")
+    if current_user.role == "faculty":
+        if (exp.lab_id, payload.batch_id) not in _get_faculty_lab_batch_pairs(db, current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not assigned to this lab and batch",
+            )
+    row = (
+        db.query(ExperimentUnlock)
+        .filter(
+            ExperimentUnlock.experiment_id == experiment_id,
+            ExperimentUnlock.batch_id == payload.batch_id,
+        )
+        .first()
+    )
+    if row is None:
+        row = ExperimentUnlock(
+            experiment_id=experiment_id,
+            batch_id=payload.batch_id,
+            is_unlocked=payload.is_unlocked,
+            unlocked_by=current_user.id,
+        )
+        db.add(row)
+    else:
+        row.is_unlocked = payload.is_unlocked
+        row.unlocked_by = current_user.id
+    db.commit()
+    return {
+        "experiment_id": experiment_id,
+        "batch_id": payload.batch_id,
+        "is_unlocked": row.is_unlocked,
+    }
+
+
+@app.get("/admin/timetable", response_model=list[TimetableSlotOut])
+def admin_list_timetable(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List all timetable slots (admin only)."""
+    return db.query(TimetableSlot).order_by(TimetableSlot.day_of_week.asc(), TimetableSlot.start_time.asc()).all()
+
+
+@app.post("/admin/timetable", response_model=TimetableSlotOut, status_code=status.HTTP_201_CREATED)
+def admin_create_timetable_slot(
+    payload: TimetableSlotCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a weekly timetable slot for a lab and batch (admin only)."""
+    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
+    if payload.end_time <= payload.start_time:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="end_time must be after start_time",
+        )
+    slot = TimetableSlot(
+        lab_id=payload.lab_id,
+        batch_id=payload.batch_id,
+        day_of_week=payload.day_of_week,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        is_active=True,
+    )
+    db.add(slot)
+    db.commit()
+    db.refresh(slot)
+    return slot
+
+
+@app.get("/admin/holidays", response_model=list[HolidayOut])
+def admin_list_holidays(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List all configured holidays (admin only)."""
+    return db.query(Holiday).order_by(Holiday.holiday_date.asc()).all()
+
+
+@app.post("/admin/holidays", response_model=HolidayOut, status_code=status.HTTP_201_CREATED)
+def admin_create_holiday(
+    payload: HolidayCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a holiday date (admin only)."""
+    existing = db.query(Holiday).filter(Holiday.holiday_date == payload.holiday_date).first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Holiday already exists for this date",
+        )
+    row = Holiday(holiday_date=payload.holiday_date, name=payload.name.strip())
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
