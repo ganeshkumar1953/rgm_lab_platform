@@ -90,6 +90,20 @@ All error responses use FastAPI's JSON format:
 
 ## Account Activation & Password Management
 
+### `POST /auth/otc`
+- **Role:** Public (students only; rate-limited)
+- **Notes:** Generates a `10`-minute, single-use, bcrypt-hashed one-time code (`5` max verification attempts, `60`-second resend cooldown) and emails it **only** to `<reg_no>@rgmcet.edu.in` via Gmail SMTP (`SMTP_USER`/`SMTP_PASSWORD` in gitignored `backend/.env`). The code is never returned in the API response or logged.
+- **Request:**
+  ```json
+  {
+    "identifier": "24091A0579",
+    "purpose": "activation"
+  }
+  ```
+  (`purpose`: `"activation"` or `"password_reset"`)
+- **Response (`200 OK`):** `{ "detail": "A one-time code has been sent to 24091A0579@rgmcet.edu.in. It expires in 10 minutes." }`
+- **Errors:** `400 Bad Request` (non-student or unknown student), `429 Too Many Requests` (60s cooldown or IP rate limit), `502`/`503` (SMTP error or unconfigured).
+
 ### `POST /auth/activate`
 - **Role:** Public (requires an admin-issued single-use, expiring activation code)
 - **Request:**

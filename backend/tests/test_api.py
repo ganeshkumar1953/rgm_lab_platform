@@ -3217,3 +3217,112 @@ def test_slice2_forced_password_change_shared_lab_experiments_and_loader(client:
     assert [s["student_reg_no"] for s in alpha_subs] == ["24091A0501"]
     assert client.patch(f"/submissions/{sub2['id']}/review", headers=fac_a, json={"status": "approved", "comment": "no"}).status_code == 403
     assert client.patch(f"/submissions/{sub1['id']}/review", headers=fac_a, json={"status": "approved", "comment": "ok"}).status_code == 200
+
+
+def test_student_email_otc_limits_cooldown_and_security(client: TestClient, monkeypatch):
+    import re
+    import auth_security
+    from auth_models import AuthCode
+
+    sent_emails = []
+
+    class FakeSmtpSsl:
+        def __init__(self, host, port, timeout=10):
+            self.host = host
+            self.port = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, password):
+            assert user == "noreply@rgmcet.edu.in"
+            assert password == "gmail-app-secret"
+
+        def send_message(self, msg):
+            sent_emails.append(
+                {
+                    "to": msg["To"],
+                    "subject": msg["Subject"],
+                    "body": msg.get_content(),
+                }
+            )
+
+    monkeypatch.setenv("SMTP_USER", "noreply@rgmcet.edu.in")
+    monkeypatch.setenv("SMTP_PASSWORD", "gmail-app-secret")
+    monkeypatch.setattr(auth_security.smtplib, "SMTP_SSL", FakeSmtpSsl)
+
+    # Non-student (faculty/admin) and unknown user rejected
+    assert client.post("/auth/otc", json={"identifier": "FAC001", "purpose": "activation"}).status_code == 400
+    assert client.post("/auth/otc", json={"identifier": "ADMIN001", "purpose": "password_reset"}).status_code == 400
+    assert client.post("/auth/otc", json={"identifier": "NOPE999", "purpose": "activation"}).status_code == 400
+
+    # Student OTC sent ONLY to <reg_no>@rgmcet.edu.in; code never returned in response
+    r1 = client.post("/auth/otc", json={"identifier": "24091A0501", "purpose": "activation"})
+    assert r1.status_code == 200, r1.text
+    assert "24091A0501@rgmcet.edu.in" in r1.json()["detail"]
+    assert len(sent_emails) == 1
+    assert sent_emails[0]["to"] == "24091A0501@rgmcet.edu.in"
+
+    m = re.search(r"([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})", sent_emails[0]["body"])
+    assert m is not None
+    otc_code = m.group(1)
+    assert otc_code not in r1.json()["detail"]
+
+    # 60s resend cooldown blocks immediate retry (429)
+    r_cool = client.post("/auth/otc", json={"identifier": "24091A0501@rgmcet.edu.in", "purpose": "activation"})
+    assert r_cool.status_code == 429
+
+    # Security events never log the OTC or SMTP password
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    events_dump = str(client.get("/admin/security-events?limit=50", headers=adm).json())
+    assert otc_code not in events_dump
+    assert "gmail-app-secret" not in events_dump
+
+    # Stored hashed with 10-minute expiry
+    session = client.test_session_local()
+    try:
+        row = session.query(AuthCode).filter(AuthCode.purpose == "activation").first()
+        assert row is not None
+        assert row.code_hash.startswith("$2")
+        ttl_secs = (row.expires_at - row.created_at).total_seconds()
+        assert 595 <= ttl_secs <= 605
+    finally:
+        session.close()
+
+    # 5 wrong attempts lock out the OTC (6th attempt with the CORRECT code fails)
+    for _ in range(5):
+        bad = client.post(
+            "/auth/activate",
+            json={"identifier": "24091A0501", "code": "ZZZZ-ZZZZ-ZZZZ", "new_password": "Strong#Password2026"},
+        )
+        assert bad.status_code == 400
+
+    locked_out = client.post(
+        "/auth/activate",
+        json={"identifier": "24091A0501", "code": otc_code, "new_password": "Strong#Password2026"},
+    )
+    assert locked_out.status_code == 400
+
+    # Password reset OTC also works end-to-end
+    r_rst = client.post("/auth/otc", json={"identifier": "24091A0502", "purpose": "password_reset"})
+    assert r_rst.status_code == 200
+    assert sent_emails[-1]["to"] == "24091A0502@rgmcet.edu.in"
+    rst_code = re.search(r"([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})", sent_emails[-1]["body"]).group(1)
+    assert (
+        client.post(
+            "/auth/password-reset",
+            json={"identifier": "24091A0502@rgmcet.edu.in", "code": rst_code, "new_password": "ResetStrong#Pass2026"},
+        ).status_code
+        == 200
+    )
+    # Single-use: replaying reset code fails
+    assert (
+        client.post(
+            "/auth/password-reset",
+            json={"identifier": "24091A0502", "code": rst_code, "new_password": "ResetStrong#Pass2027"},
+        ).status_code
+        == 400
+    )

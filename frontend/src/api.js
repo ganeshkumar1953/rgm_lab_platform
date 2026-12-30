@@ -54,6 +54,23 @@ export function resetPassword(identifier, code, newPassword) {
   });
 }
 
+/** Call POST /auth/otc to email a 10-minute student OTC to <reg_no>@rgmcet.edu.in. */
+export function requestStudentOtc(identifier, purpose) {
+  return apiRequest("/auth/otc", {
+    method: "POST",
+    body: { identifier, purpose },
+  });
+}
+
+/** Call POST /auth/change-password using a normal or password_change token. */
+export function changePassword(token, currentPassword, newPassword) {
+  return apiRequest("/auth/change-password", {
+    method: "POST",
+    token,
+    body: { current_password: currentPassword, new_password: newPassword },
+  });
+}
+
 /** Call POST /auth/logout to revoke the current JWT on the server. */
 export function logoutUser(token) {
   return apiRequest("/auth/logout", {

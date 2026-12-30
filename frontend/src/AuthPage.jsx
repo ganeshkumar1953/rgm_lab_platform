@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   TOKEN_KEY,
   activateAccount,
+  changePassword,
   fetchCurrentUser,
   loginUser,
+  logoutUser,
+  requestStudentOtc,
   resetPassword,
 } from "./api.js";
 
@@ -71,16 +74,26 @@ function evaluatePasswordChecks(password, confirmPassword, identifier) {
 }
 
 export default function AuthPage({ onAuthenticated }) {
-  const [mode, setMode] = useState("login"); // "login" | "activate" | "reset"
+  const [mode, setMode] = useState("login"); // "login" | "activate" | "reset" | "force_change"
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [pendingToken, setPendingToken] = useState("");
   const [code, setCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [sendingOtc, setSendingOtc] = useState(false);
+  const [otcCooldown, setOtcCooldown] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    if (otcCooldown <= 0) return;
+    const timer = setTimeout(() => setOtcCooldown((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [otcCooldown]);
 
   function switchMode(nextMode, keepNotice = false) {
     setMode(nextMode);
@@ -89,10 +102,13 @@ export default function AuthPage({ onAuthenticated }) {
       setNotice("");
     }
     setPassword("");
+    setCurrentPassword("");
+    setPendingToken("");
     setCode("");
     setNewPassword("");
     setConfirmPassword("");
     setShowPassword(false);
+    setOtcCooldown(0);
   }
 
   async function handleLogin(event) {
@@ -102,9 +118,19 @@ export default function AuthPage({ onAuthenticated }) {
     setSubmitting(true);
 
     try {
-      const { access_token: token } = await loginUser(identifier.trim(), password);
-      localStorage.setItem(TOKEN_KEY, token);
-      const profile = await fetchCurrentUser(token);
+      const data = await loginUser(identifier.trim(), password);
+      if (data.requires_password_change) {
+        setPendingToken(data.access_token);
+        setCurrentPassword(password);
+        setPassword("");
+        setNewPassword("");
+        setConfirmPassword("");
+        setShowPassword(false);
+        setMode("force_change");
+        return;
+      }
+      localStorage.setItem(TOKEN_KEY, data.access_token);
+      const profile = await fetchCurrentUser(data.access_token);
       setPassword("");
       onAuthenticated(profile);
     } catch (err) {
@@ -112,6 +138,26 @@ export default function AuthPage({ onAuthenticated }) {
       setError(err.message);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleGenerateOtc() {
+    if (!identifier.trim()) {
+      setError("Enter your student registration number or college email first.");
+      return;
+    }
+    setError("");
+    setNotice("");
+    setSendingOtc(true);
+    try {
+      const purpose = mode === "activate" ? "activation" : "password_reset";
+      const res = await requestStudentOtc(identifier.trim(), purpose);
+      setNotice(res.detail);
+      setOtcCooldown(60);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSendingOtc(false);
     }
   }
 
@@ -143,6 +189,36 @@ export default function AuthPage({ onAuthenticated }) {
     }
   }
 
+  async function handleForcePasswordChange(event) {
+    event.preventDefault();
+    setError("");
+    setNotice("");
+
+    const checks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
+    if (!checks.allValid) {
+      setError("Please satisfy all strong-password requirements before continuing.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await changePassword(pendingToken, currentPassword, newPassword);
+      setNotice("Password changed successfully. Sign in with your new password.");
+      switchMode("login", true);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function handleCancelForceChange() {
+    if (pendingToken) {
+      logoutUser(pendingToken).catch(() => {});
+    }
+    switchMode("login");
+  }
+
   const pwChecks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
 
   if (mode === "login") {
@@ -165,12 +241,12 @@ export default function AuthPage({ onAuthenticated }) {
                 type="text"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="e.g. 24091A0579, 24091A0579@rgmcet.edu.in, or FAC001"
+                placeholder="e.g. 24091A0579, 24091A0579@rgmcet.edu.in, or faculty email"
                 autoComplete="username"
                 required
               />
               <div className="field-hint">
-                Students: reg_no or reg_no@rgmcet.edu.in · Faculty: email, mobile, or FAC001
+                Students: reg_no or reg_no@rgmcet.edu.in · Faculty: email or mobile
               </div>
             </div>
 
@@ -214,7 +290,100 @@ export default function AuthPage({ onAuthenticated }) {
               className="link-btn"
               onClick={() => switchMode("reset")}
             >
-              Forgot password? Reset with admin code
+              Forgot password? Reset with one-time code
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === "force_change") {
+    return (
+      <div className="page">
+        <div className="card auth-card">
+          <h1>Change Temporary Password</h1>
+          <p className="subtitle">
+            Your account ({identifier}) has a temporary password. Set a new strong password to continue.
+          </p>
+
+          {error && <div className="error" role="alert">{error}</div>}
+
+          <form onSubmit={handleForcePasswordChange}>
+            <div className="field">
+              <label htmlFor="force-current-pw">Current Temporary Password</label>
+              <input
+                id="force-current-pw"
+                type={showPassword ? "text" : "password"}
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                autoComplete="current-password"
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="force-new-pw">New Password</label>
+              <div className="pw-input-row">
+                <input
+                  id="force-new-pw"
+                  type={showPassword ? "text" : "password"}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="At least 10 characters"
+                  autoComplete="new-password"
+                  required
+                />
+                <button
+                  type="button"
+                  className="pw-toggle-btn"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="force-confirm-pw">Confirm New Password</label>
+              <input
+                id="force-confirm-pw"
+                type={showPassword ? "text" : "password"}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter new password"
+                autoComplete="new-password"
+                required
+              />
+            </div>
+
+            <ul className="pw-hints" aria-label="Password requirements">
+              {pwChecks.items.map((item) => (
+                <li
+                  key={item.key}
+                  className={`pw-hint-item ${item.ok ? "pw-hint-ok" : "pw-hint-pending"}`}
+                >
+                  <span aria-hidden="true">{item.ok ? "✓" : "•"}</span>
+                  <span>{item.label}</span>
+                </li>
+              ))}
+            </ul>
+
+            <button
+              type="submit"
+              disabled={submitting || !currentPassword || !pwChecks.allValid}
+            >
+              {submitting ? "Updating Password..." : "Update Password"}
+            </button>
+          </form>
+
+          <div className="auth-links">
+            <button
+              type="button"
+              className="link-btn"
+              onClick={handleCancelForceChange}
+            >
+              Cancel and return to Sign In
             </button>
           </div>
         </div>
@@ -230,10 +399,11 @@ export default function AuthPage({ onAuthenticated }) {
         <h1>{isActivate ? "Activate Account" : "Reset Password"}</h1>
         <p className="subtitle">
           {isActivate
-            ? "Enter your account identifier, admin-issued activation code, and a strong password"
-            : "Enter your account identifier, admin-issued reset code, and a new strong password"}
+            ? "Students: click Generate OTC to receive a 10-minute code at your college email"
+            : "Students: click Generate OTC to receive a 10-minute reset code at your college email"}
         </p>
 
+        {notice && <div className="auth-success" role="status">{notice}</div>}
         {error && <div className="error" role="alert">{error}</div>}
 
         <form onSubmit={handleCodePasswordSubmit}>
@@ -241,15 +411,33 @@ export default function AuthPage({ onAuthenticated }) {
             <label htmlFor="code-identifier">
               Registration No. / College Email / Faculty Contact
             </label>
-            <input
-              id="code-identifier"
-              type="text"
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="e.g. 24091A0579 or 24091A0579@rgmcet.edu.in"
-              autoComplete="username"
-              required
-            />
+            <div className="pw-input-row">
+              <input
+                id="code-identifier"
+                type="text"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder="e.g. 24091A0579 or 24091A0579@rgmcet.edu.in"
+                autoComplete="username"
+                required
+              />
+              <button
+                type="button"
+                className="pw-toggle-btn"
+                onClick={handleGenerateOtc}
+                disabled={sendingOtc || otcCooldown > 0 || !identifier.trim()}
+                title="Send a 10-minute OTC to <reg_no>@rgmcet.edu.in"
+              >
+                {sendingOtc
+                  ? "Sending..."
+                  : otcCooldown > 0
+                    ? `Resend (${otcCooldown}s)`
+                    : "Generate OTC"}
+              </button>
+            </div>
+            <div className="field-hint">
+              Student OTCs are emailed only to &lt;reg_no&gt;@rgmcet.edu.in (10 min, 5 tries).
+            </div>
           </div>
 
           <div className="field">

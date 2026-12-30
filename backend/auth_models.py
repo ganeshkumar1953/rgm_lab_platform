@@ -32,6 +32,7 @@ class AuthCode(Base):
     purpose = Column(String, nullable=False, index=True)
     code_hash = Column(String, nullable=False)
     expires_at = Column(DateTime, nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
     used_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
     issued_by = Column(String, nullable=True)

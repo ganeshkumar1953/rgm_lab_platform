@@ -14,6 +14,13 @@ class ActivateAccountRequest(BaseModel):
     new_password: str = Field(..., min_length=1, max_length=128)
 
 
+class OtcRequest(BaseModel):
+    """Payload for POST /auth/otc (student email OTC generation)."""
+
+    identifier: str = Field(..., min_length=1, max_length=120)
+    purpose: Literal["activation", "password_reset"] = "activation"
+
+
 class PasswordResetRequest(BaseModel):
     """Payload for POST /auth/password-reset."""
 

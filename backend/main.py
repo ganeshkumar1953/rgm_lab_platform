@@ -37,6 +37,7 @@ from auth_schemas import (
     AdminUserContactUpdate,
     ChangePasswordRequest,
     MessageResponse,
+    OtcRequest,
     PasswordResetRequest,
     SecurityEventOut,
     TotpConfirmRequest,
@@ -45,9 +46,12 @@ from auth_schemas import (
     TotpSetupResponse,
 )
 from auth_security import (
+    COLLEGE_EMAIL_DOMAIN,
+    OTC_TTL_MINUTES,
     build_totp_uri,
     check_auth_rate_limit,
     check_login_lockout,
+    check_otc_resend_cooldown,
     clear_login_lockout,
     consume_recovery_code,
     generate_totp_secret,
@@ -59,6 +63,7 @@ from auth_security import (
     replace_recovery_codes,
     reset_rate_limits,
     resolve_user_by_identifier,
+    send_otc_email,
     validate_password_strength,
     verify_and_consume_auth_code,
     verify_totp_code,
@@ -219,6 +224,14 @@ def _migrate_db() -> None:
         conn.execute(
             text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_phone ON users (phone)")
         )
+
+        auth_code_cols = [
+            row[1] for row in conn.execute(text("PRAGMA table_info(auth_codes)"))
+        ]
+        if auth_code_cols and "attempts" not in auth_code_cols:
+            conn.execute(
+                text("ALTER TABLE auth_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            )
 
         cols = [
             row[1] for row in conn.execute(text("PRAGMA table_info(experiments)"))
@@ -782,6 +795,112 @@ def activate_account(
     )
     db.commit()
     return MessageResponse(detail="Account activated successfully. You can now log in.")
+
+
+@app.post("/auth/otc", response_model=MessageResponse)
+def request_student_otc(
+    payload: OtcRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Email a single-use 10-minute OTC to <reg_no>@rgmcet.edu.in (students only)."""
+    ip = _client_ip(request)
+    _enforce_auth_rate_limit(request, db, "otc", payload.identifier)
+
+    user = resolve_user_by_identifier(db, payload.identifier)
+    if user is None or user.role != "student":
+        log_security_event(
+            db,
+            event_type="otc_rejected",
+            user_id=user.id if user else None,
+            identifier=payload.identifier,
+            ip_address=ip,
+            success=False,
+            detail="Student account not found or non-student requested OTC",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student account not found. Enter a valid student reg_no or college email.",
+        )
+
+    wait_seconds = check_otc_resend_cooldown(db, user.id, payload.purpose)
+    if wait_seconds is not None:
+        log_security_event(
+            db,
+            event_type="otc_cooldown",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail=f"OTC resend cooldown active ({wait_seconds}s remaining)",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Please wait {wait_seconds} second(s) before requesting another code.",
+        )
+
+    target_email = f"{user.reg_no.upper()}{COLLEGE_EMAIL_DOMAIN}"
+    plain_code, _ = issue_auth_code(
+        db=db,
+        user=user,
+        purpose=payload.purpose,
+        ttl_minutes=OTC_TTL_MINUTES,
+        issued_by="student_otc",
+    )
+    db.flush()
+
+    try:
+        send_otc_email(
+            to_email=target_email,
+            reg_no=user.reg_no,
+            purpose=payload.purpose,
+            plain_code=plain_code,
+        )
+    except RuntimeError as exc:
+        db.rollback()
+        log_security_event(
+            db,
+            event_type="otc_send_failed",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="SMTP service not configured",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except Exception:
+        db.rollback()
+        log_security_event(
+            db,
+            event_type="otc_send_failed",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=False,
+            detail="SMTP delivery failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to send one-time code email. Please try again shortly.",
+        )
+
+    log_security_event(
+        db,
+        event_type="otc_sent",
+        user_id=user.id,
+        identifier=user.reg_no,
+        ip_address=ip,
+        success=True,
+        detail=f"Sent {payload.purpose} OTC to {target_email}",
+        commit=False,
+    )
+    db.commit()
+    return MessageResponse(
+        detail=f"A one-time code has been sent to {target_email}. It expires in {OTC_TTL_MINUTES} minutes."
+    )
 
 
 @app.post("/auth/logout", response_model=MessageResponse)

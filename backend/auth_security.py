@@ -3,20 +3,26 @@
 import base64
 from collections import deque
 from datetime import datetime, timedelta
+from email.message import EmailMessage
 import hashlib
 import hmac
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
+import smtplib
 import struct
 import threading
 import time
 from typing import Callable, Optional
 from urllib.parse import quote
 
+from dotenv import load_dotenv
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+
+load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 from auth import hash_password, verify_password
 from auth_models import AuthCode, LoginLockout, RecoveryCode, SecurityEvent
@@ -33,6 +39,9 @@ LOGIN_LOCKOUT_SECONDS = 5 * 60
 
 DEFAULT_ACTIVATION_TTL_MINUTES = 24 * 60  # 24 hours
 DEFAULT_RESET_TTL_MINUTES = 30  # 30 minutes
+OTC_TTL_MINUTES = 10
+OTC_MAX_ATTEMPTS = 5
+OTC_RESEND_COOLDOWN_SECONDS = 60
 RECOVERY_CODE_COUNT = 8
 TOTP_STEP_SECONDS = 30
 TOTP_DIGITS = 6
@@ -234,7 +243,7 @@ def verify_and_consume_auth_code(
     purpose: str,
     raw_code: str,
 ) -> Optional[AuthCode]:
-    """Verify an unexpired, unused, unrevoked code and mark it used. Returns row or None."""
+    """Verify an unexpired, unused, unrevoked code (<5 tries) and mark it used."""
     normalized = normalize_code(raw_code)
     if not normalized:
         return None
@@ -247,6 +256,7 @@ def verify_and_consume_auth_code(
             AuthCode.used_at.is_(None),
             AuthCode.revoked_at.is_(None),
             AuthCode.expires_at > now,
+            AuthCode.attempts < OTC_MAX_ATTEMPTS,
         )
         .order_by(AuthCode.created_at.desc())
         .all()
@@ -255,7 +265,78 @@ def verify_and_consume_auth_code(
         if verify_password(normalized, row.code_hash):
             row.used_at = now
             return row
+
+    if candidates:
+        latest = candidates[0]
+        latest.attempts = (latest.attempts or 0) + 1
+        if latest.attempts >= OTC_MAX_ATTEMPTS:
+            latest.revoked_at = now
+        db.commit()
     return None
+
+
+def check_otc_resend_cooldown(
+    db: Session,
+    user_id: int,
+    purpose: str,
+) -> Optional[int]:
+    """Return seconds remaining in 60s resend cooldown, or None if allowed."""
+    latest = (
+        db.query(AuthCode)
+        .filter(
+            AuthCode.user_id == user_id,
+            AuthCode.purpose == purpose,
+        )
+        .order_by(AuthCode.created_at.desc())
+        .first()
+    )
+    if latest is None or latest.created_at is None:
+        return None
+    elapsed = (utc_now() - latest.created_at).total_seconds()
+    if elapsed < OTC_RESEND_COOLDOWN_SECONDS:
+        return max(1, int(OTC_RESEND_COOLDOWN_SECONDS - elapsed + 0.999))
+    return None
+
+
+def send_otc_email(
+    to_email: str,
+    reg_no: str,
+    purpose: str,
+    plain_code: str,
+) -> None:
+    """Send a one-time code to the student's @rgmcet.edu.in address via Gmail SMTP."""
+    # Reload .env if present (no-op if env vars are already set)
+    load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
+    if not smtp_user or not smtp_password:
+        raise RuntimeError("SMTP_USER and SMTP_PASSWORD must be configured in backend/.env.")
+
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
+    smtp_port = int(os.getenv("SMTP_PORT", "465").strip() or "465")
+
+    action_label = "Account Activation" if purpose == "activation" else "Password Reset"
+    msg = EmailMessage()
+    msg["Subject"] = f"RGM Lab Platform - {action_label} Code"
+    msg["From"] = smtp_user
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hello {reg_no},\n\n"
+        f"Your one-time {action_label.lower()} code is: {plain_code}\n\n"
+        f"This code expires in {OTC_TTL_MINUTES} minutes, can be used once, "
+        f"and allows up to {OTC_MAX_ATTEMPTS} attempts.\n"
+        f"If you did not request this code, please ignore this email.\n"
+    )
+
+    if smtp_port == 587:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+            server.login(smtp_user, smtp_password)
+            server.send_message(msg)
 
 
 # --- TOTP 2FA (RFC 6238, stdlib only) & Recovery Codes ---
