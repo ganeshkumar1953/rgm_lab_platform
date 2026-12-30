@@ -22,16 +22,43 @@ async function apiRequest(path, { method = "GET", token, body } = {}) {
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.detail || `Request failed (${response.status})`);
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map((item) => item.msg || JSON.stringify(item)).join("; ")
+      : data.detail;
+    throw new Error(detail || `Request failed (${response.status})`);
   }
   return data;
 }
 
-/** Call POST /login with registration number and password. */
-export function loginUser(regNo, password) {
+/** Call POST /login with identifier (reg_no, college email, faculty email/mobile/ID) and password. */
+export function loginUser(identifier, password) {
   return apiRequest("/login", {
     method: "POST",
-    body: { reg_no: regNo, password },
+    body: { identifier, password },
+  });
+}
+
+/** Call POST /auth/activate with identifier, one-time activation code, and new password. */
+export function activateAccount(identifier, code, newPassword) {
+  return apiRequest("/auth/activate", {
+    method: "POST",
+    body: { identifier, code, new_password: newPassword },
+  });
+}
+
+/** Call POST /auth/password-reset with identifier, one-time reset code, and new password. */
+export function resetPassword(identifier, code, newPassword) {
+  return apiRequest("/auth/password-reset", {
+    method: "POST",
+    body: { identifier, code, new_password: newPassword },
+  });
+}
+
+/** Call POST /auth/logout to revoke the current JWT on the server. */
+export function logoutUser(token) {
+  return apiRequest("/auth/logout", {
+    method: "POST",
+    token,
   });
 }
 
