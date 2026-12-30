@@ -187,7 +187,7 @@ Request size limits:
 
 ### `POST /experiments`
 - **Role:** `faculty` only
-- **Notes:** Requires `lab_id` and `batch_id`. Both must exist and be active, and the faculty member must hold an active assignment for that `(lab_id, batch_id)` pair.
+- **Notes:** Accepts `lab_id` and `batch_id` (both must exist and be active, and the faculty member must hold an active assignment for that pair). If both are omitted and the faculty member has **exactly one** active `(lab_id, batch_id)` assignment, that assignment is used automatically.
 - **Request:**
   ```json
   {
@@ -202,7 +202,7 @@ Request size limits:
   }
   ```
 - **Response (`201 Created`):** `ExperimentDetailOut` object (`my_submission: null`).
-- **Errors:** `400 Bad Request` if `number` already exists or lab/batch is inactive; `403 Forbidden` for students or unassigned `(lab_id, batch_id)`; `404 Not Found` if lab or batch does not exist.
+- **Errors:** `400 Bad Request` if `number` already exists, lab/batch is inactive, only one of `lab_id`/`batch_id` is supplied, or multiple active assignments exist when omitted; `403 Forbidden` for students, unassigned `(lab_id, batch_id)`, or no active assignments; `404 Not Found` if lab or batch does not exist.
 
 ### `PATCH /experiments/{experiment_id}`
 - **Role:** `faculty` only

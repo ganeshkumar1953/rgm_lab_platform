@@ -232,8 +232,9 @@ node_modules/
 *.sqlite
 *.sqlite3
 
-# Local student import CSV
+# Local student import CSV and generated passwords
 backend/students.csv
+backend/passwords.csv
 
 # Database backups
 backups/

@@ -2869,3 +2869,145 @@ def test_auth_logout_password_change_reset_rate_limit_and_security_events(client
         assert r.status_code == 200
     limited = client.post("/login", json={"identifier": "24091A0502", "password": "student123"})
     assert limited.status_code == 429
+
+
+def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client: TestClient, tmp_path):
+    import csv
+    from auth_security import validate_password_strength
+    from rotate_default_passwords import rotate_default_student_passwords
+    from setup_default_batch import setup_default_batch
+
+    csv_path = tmp_path / "students.csv"
+    csv_path.write_text(
+        "reg_no,name\n24091A0501,Student One\n24091A0599,New CSV Student\n",
+        encoding="utf-8",
+    )
+
+    session = client.test_session_local()
+    try:
+        # 1. setup_default_batch is idempotent and places CSV students, FAC001, and experiments in CSE-III
+        s1 = setup_default_batch(session, csv_path=csv_path, batch_name="CSE-III")
+        assert s1["lab_code"] == "CS301"
+        assert s1["batch_name"] == "CSE-III"
+        assert s1["students_created"] == 1
+        assert s1["enrollments_created"] == 2
+        assert s1["experiments_scoped"] == 2
+
+        s2 = setup_default_batch(session, csv_path=csv_path, batch_name="CSE-III")
+        assert s2["students_created"] == 0
+        assert s2["enrollments_created"] == 0
+        assert s2["enrollments_existing"] == 2
+        assert s2["experiments_scoped"] == 0
+
+        # 2. Rotate default student passwords to unique strong random ones saved in passwords.csv
+        pw_csv = tmp_path / "passwords.csv"
+        rot1 = rotate_default_student_passwords(session, output_csv=pw_csv, max_workers=2)
+        assert rot1["rotated_count"] == 3  # 24091A0501, 24091A0502, 24091A0599
+        assert pw_csv.exists()
+
+        with pw_csv.open("r", encoding="utf-8", newline="") as handle:
+            pw_rows = {r["reg_no"]: r["password"] for r in csv.DictReader(handle)}
+        assert set(pw_rows.keys()) == {"24091A0501", "24091A0502", "24091A0599"}
+        assert len(set(pw_rows.values())) == 3
+        for reg_no, pw in pw_rows.items():
+            validate_password_strength(pw, reg_no)
+
+        # Re-running rotation skips already-rotated accounts and preserves passwords.csv
+        rot2 = rotate_default_student_passwords(session, output_csv=pw_csv, max_workers=2)
+        assert rot2["rotated_count"] == 0
+        with pw_csv.open("r", encoding="utf-8", newline="") as handle:
+            pw_rows_after = {r["reg_no"]: r["password"] for r in csv.DictReader(handle)}
+        assert pw_rows_after == pw_rows
+    finally:
+        session.close()
+
+    # Old default password no longer works; new random password works
+    assert client.post("/login", json={"reg_no": "24091A0501", "password": "student123"}).status_code == 401
+    stu = _auth_header(client, "24091A0501", pw_rows["24091A0501"])
+    fac = _auth_header(client, "FAC001", "faculty123")
+    adm = _auth_header(client, "ADMIN001", "admin123")
+
+    # 3. POST /experiments auto-uses single active assignment when lab_id and batch_id are omitted
+    created = client.post(
+        "/experiments",
+        headers=fac,
+        json={
+            "number": 3,
+            "title": "Auto Scoped Exp",
+            "aim": "Test auto scope",
+            "description": "Created without explicit lab_id/batch_id",
+            "algorithm": "Step 1: print OK",
+            "experiment_date": "2026-07-20",
+        },
+    )
+    assert created.status_code == 201, created.text
+    exp_id = created.json()["id"]
+    assert created.json()["lab_id"] == s1["lab_id"]
+    assert created.json()["batch_id"] == s1["batch_id"]
+
+    # Partial scope (only lab_id without batch_id) -> 400
+    assert (
+        client.post(
+            "/experiments",
+            headers=fac,
+            json={
+                "number": 4,
+                "title": "Partial Scope",
+                "aim": "a",
+                "description": "d",
+                "algorithm": "alg",
+                "experiment_date": "2026-07-21",
+                "lab_id": s1["lab_id"],
+            },
+        ).status_code
+        == 400
+    )
+
+    # With two active assignments, omitting lab_id/batch_id -> 400
+    b2 = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "CSE-IV", "branch": "CSE", "year": "IV", "semester": "I", "academic_year": "2026-27"},
+    ).json()
+    fac_id = next(u["id"] for u in client.get("/admin/users?role=faculty", headers=adm).json() if u["reg_no"] == "FAC001")
+    a2 = client.post(
+        "/admin/assignments",
+        headers=adm,
+        json={"faculty_id": fac_id, "lab_id": s1["lab_id"], "batch_id": b2["id"]},
+    ).json()
+    assert (
+        client.post(
+            "/experiments",
+            headers=fac,
+            json={
+                "number": 5,
+                "title": "Ambiguous Scope",
+                "aim": "a",
+                "description": "d",
+                "algorithm": "alg",
+                "experiment_date": "2026-07-22",
+            },
+        ).status_code
+        == 400
+    )
+    client.patch(f"/admin/assignments/{a2['id']}", headers=adm, json={"is_active": False})
+
+    # 4. Full student flow with rotated password: submit -> faculty approve -> record PDF download
+    sub = client.post(
+        f"/experiments/{exp_id}/submit",
+        headers=stu,
+        json={"code": "print('OK')", "result": "Printed OK."},
+    )
+    assert sub.status_code == 200, sub.text
+    sub_id = sub.json()["id"]
+
+    appr = client.patch(
+        f"/submissions/{sub_id}/review",
+        headers=fac,
+        json={"status": "approved", "comment": "Approved."},
+    )
+    assert appr.status_code == 200, appr.text
+
+    pdf = client.get("/record/pdf", headers=stu)
+    assert pdf.status_code == 200, pdf.text
+    assert pdf.content.startswith(b"%PDF")

@@ -104,8 +104,8 @@ class ExperimentCreate(BaseModel):
     description: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
     algorithm: str = Field(..., min_length=1, max_length=MAX_TEXT_FIELD_CHARS)
     experiment_date: date
-    lab_id: int = Field(..., ge=1)
-    batch_id: int = Field(..., ge=1)
+    lab_id: Optional[int] = Field(default=None, ge=1)
+    batch_id: Optional[int] = Field(default=None, ge=1)
 
 
 class ExperimentDateUpdate(BaseModel):

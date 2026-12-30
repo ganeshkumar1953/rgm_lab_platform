@@ -1518,12 +1518,33 @@ def create_experiment(
     db: Session = Depends(get_db),
 ):
     """Create a new lab experiment scoped to an assigned (lab, batch) (faculty only)."""
-    _validate_experiment_scope(db, payload.lab_id, payload.batch_id)
-    if (payload.lab_id, payload.batch_id) not in _get_faculty_lab_batch_pairs(db, faculty.id):
+    active_pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
+    if payload.lab_id is None and payload.batch_id is None:
+        if len(active_pairs) == 1:
+            resolved_lab_id, resolved_batch_id = next(iter(active_pairs))
+        elif len(active_pairs) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You have no active lab and batch assignments",
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Multiple active assignments found; specify lab_id and batch_id",
+            )
+    elif payload.lab_id is None or payload.batch_id is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only create experiments for your assigned labs and batches",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide both lab_id and batch_id, or omit both when you have a single active assignment",
         )
+    else:
+        resolved_lab_id, resolved_batch_id = payload.lab_id, payload.batch_id
+        _validate_experiment_scope(db, resolved_lab_id, resolved_batch_id)
+        if (resolved_lab_id, resolved_batch_id) not in active_pairs:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only create experiments for your assigned labs and batches",
+            )
 
     existing = (
         db.query(Experiment)
@@ -1543,8 +1564,8 @@ def create_experiment(
         description=payload.description.strip(),
         algorithm=payload.algorithm.strip(),
         experiment_date=payload.experiment_date,
-        lab_id=payload.lab_id,
-        batch_id=payload.batch_id,
+        lab_id=resolved_lab_id,
+        batch_id=resolved_batch_id,
         created_by=faculty.id,
     )
     db.add(exp)
