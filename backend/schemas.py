@@ -95,6 +95,45 @@ class QueueStatusOut(BaseModel):
     max_active_per_user: int
 
 
+class NotificationOut(BaseModel):
+    """In-app notification representation."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    recipient_id: int
+    type: str
+    title: str
+    message: str
+    related_entity_type: Optional[str] = None
+    related_entity_id: Optional[int] = None
+    is_read: bool
+    read_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class NotificationListOut(BaseModel):
+    """Paginated notification list with total and unread counts."""
+
+    items: list[NotificationOut]
+    total: int
+    unread_count: int
+    limit: int
+    offset: int
+
+
+class UnreadCountOut(BaseModel):
+    """Unread notification count."""
+
+    unread_count: int
+
+
+class MarkAllReadOut(BaseModel):
+    """Result of marking all notifications as read."""
+
+    marked_count: int
+
+
 class ExperimentCreate(BaseModel):
     """Payload for POST /experiments (faculty only)."""
 

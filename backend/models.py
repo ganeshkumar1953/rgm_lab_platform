@@ -233,3 +233,28 @@ class Dataset(Base):
     size_bytes = Column(Integer, nullable=False)
     sha256 = Column(String, nullable=False)
     created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class Notification(Base):
+    """In-app notification for students, faculty, and admins."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "recipient_id",
+            "dedupe_key",
+            name="uq_notification_recipient_dedupe",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    recipient_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    type = Column(String, nullable=False, index=True)
+    title = Column(String, nullable=False)
+    message = Column(Text, nullable=False)
+    related_entity_type = Column(String, nullable=True)
+    related_entity_id = Column(Integer, nullable=True)
+    dedupe_key = Column(String, nullable=True)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    read_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now, index=True)
