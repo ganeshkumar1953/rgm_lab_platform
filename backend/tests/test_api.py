@@ -2945,7 +2945,7 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
     assert created.json()["lab_id"] == s1["lab_id"]
     assert created.json()["batch_id"] == s1["batch_id"]
 
-    # Partial scope (only lab_id without batch_id) -> 400
+    # Partial scope (batch_id without lab_id) -> 400; lab_id without batch_id -> 201 (lab-shared)
     assert (
         client.post(
             "/experiments",
@@ -2957,13 +2957,34 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
                 "description": "d",
                 "algorithm": "alg",
                 "experiment_date": "2026-07-21",
-                "lab_id": s1["lab_id"],
+                "batch_id": s1["batch_id"],
             },
         ).status_code
         == 400
     )
+    shared_created = client.post(
+        "/experiments",
+        headers=fac,
+        json={
+            "number": 4,
+            "title": "Lab Shared Scope",
+            "aim": "a",
+            "description": "d",
+            "algorithm": "alg",
+            "experiment_date": "2026-07-21",
+            "lab_id": s1["lab_id"],
+        },
+    )
+    assert shared_created.status_code == 201
+    assert shared_created.json()["lab_id"] == s1["lab_id"]
+    assert shared_created.json()["batch_id"] is None
 
-    # With two active assignments, omitting lab_id/batch_id -> 400
+    # With two active labs, omitting lab_id/batch_id -> 400
+    l2 = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={"code": "CS302", "name": "Second Lab", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
     b2 = client.post(
         "/admin/batches",
         headers=adm,
@@ -2973,7 +2994,7 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
     a2 = client.post(
         "/admin/assignments",
         headers=adm,
-        json={"faculty_id": fac_id, "lab_id": s1["lab_id"], "batch_id": b2["id"]},
+        json={"faculty_id": fac_id, "lab_id": l2["id"], "batch_id": b2["id"]},
     ).json()
     assert (
         client.post(
@@ -3080,3 +3101,119 @@ def test_import_students_updates_only_names_and_seed_preserves_them(client: Test
         assert session.query(StudentEnrollment).filter(StudentEnrollment.student_id == s79.id).count() == 1
     finally:
         session.close()
+
+
+def test_slice2_forced_password_change_shared_lab_experiments_and_loader(client: TestClient, tmp_path):
+    from load_slice2_data import apply_slice2_reset_and_load
+    from models import Batch, Experiment, FacultyAssignment, Lab, StudentEnrollment, Submission
+
+    fac_csv = tmp_path / "faculty.csv"
+    fac_csv.write_text(
+        "name,email,initial_password\n"
+        "Dr. Alpha,alpha@rgmcet.edu.in,alpha001\n"
+        "Dr. Beta,beta@rgmcet.edu.in,beta002\n",
+        encoding="utf-8",
+    )
+    stu_csv = tmp_path / "students.csv"
+    stu_csv.write_text(
+        "reg_no,name\n"
+        "24091A0501,Student A\n"
+        "24091A0502,Student B\n",
+        encoding="utf-8",
+    )
+    alloc_csv = tmp_path / "alloc.csv"
+    alloc_csv.write_text(
+        "group,subject,faculty,reg_no\n"
+        "A,Machine Learning,Dr. Alpha,24091A0501\n"
+        "B,Machine Learning,Dr. Beta,24091A0502\n"
+        "A,Cryptography & Network Security,Dr. Beta,24091A0501\n"
+        "A,Cloud Computing,Dr. Alpha,24091A0501\n",  # ignored non-ML/CNS subject
+        encoding="utf-8",
+    )
+
+    session = client.test_session_local()
+    try:
+        summary = apply_slice2_reset_and_load(
+            session,
+            faculty_csv=fac_csv,
+            students_csv=stu_csv,
+            alloc_csv=alloc_csv,
+        )
+        assert summary["faculty_imported"] == 2
+        assert summary["students_imported"] == 2
+        assert summary["labs_created"] == 2
+        assert summary["sections_created"] == 3  # ML-A-1, ML-B-1, CNS-A-1
+        assert summary["enrollments_created"] == 3
+        assert summary["experiments_shared"] == 2  # seeded Exp 1 and Exp 2 kept & shared on ML
+
+        # Admin kept; old submissions cleared; students unactivated
+        assert session.query(User).filter(User.role == "admin").count() == 1
+        assert session.query(Submission).count() == 0
+        assert all(
+            not s.is_activated
+            for s in session.query(User).filter(User.role == "student").all()
+        )
+        assert session.query(Lab).filter(Lab.semester == "II").count() == 2
+        assert session.query(Batch).filter(Batch.semester == "II").count() == 3
+    finally:
+        session.close()
+
+    # 1. Faculty email login with temporary initial_password requires forced password change
+    fac_login = client.post("/login", json={"identifier": "alpha@rgmcet.edu.in", "password": "alpha001"})
+    assert fac_login.status_code == 200, fac_login.text
+    assert fac_login.json()["requires_password_change"] is True
+    temp_headers = {"Authorization": f"Bearer {fac_login.json()['access_token']}"}
+
+    # Restricted token blocked from /experiments until password is changed
+    assert client.get("/experiments", headers=temp_headers).status_code == 403
+
+    chg = client.post(
+        "/auth/change-password",
+        headers=temp_headers,
+        json={"current_password": "alpha001", "new_password": "StrongFaculty#Pass2026"},
+    )
+    assert chg.status_code == 200, chg.text
+
+    # After password change, email login returns full access token
+    fac_a = _auth_header(client, "alpha@rgmcet.edu.in", "StrongFaculty#Pass2026")
+    # Update Beta's password too
+    b_tmp = client.post("/login", json={"identifier": "beta@rgmcet.edu.in", "password": "beta002"}).json()["access_token"]
+    assert (
+        client.post(
+            "/auth/change-password",
+            headers={"Authorization": f"Bearer {b_tmp}"},
+            json={"current_password": "beta002", "new_password": "SecondFaculty#Pass2026"},
+        ).status_code
+        == 200
+    )
+    fac_b = _auth_header(client, "beta@rgmcet.edu.in", "SecondFaculty#Pass2026")
+
+    # 2. Both ML sections share the ML experiments; faculty sees only their own section's submissions
+    exps_a = client.get("/experiments", headers=fac_a).json()
+    exps_b = client.get("/experiments", headers=fac_b).json()
+    assert len(exps_a) == 2
+    assert len(exps_b) >= 2  # Beta has ML and CNS
+
+    # Activate 24091A0501 and 24091A0502 via admin codes to test shared ML experiment submission isolation
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    for reg, pw in (("24091A0501", "StudentOne#Strong2026"), ("24091A0502", "StudentTwo#Strong2026")):
+        code = client.post("/admin/auth/codes", headers=adm, json={"reg_no": reg, "purpose": "activation"}).json()["code"]
+        assert client.post("/auth/activate", json={"identifier": reg, "code": code, "new_password": pw}).status_code == 200
+
+    stu1 = _auth_header(client, "24091A0501", "StudentOne#Strong2026")
+    stu2 = _auth_header(client, "24091A0502", "StudentTwo#Strong2026")
+
+    # Both students in different ML sections see the shared ML experiments
+    s1_exps = client.get("/experiments", headers=stu1).json()
+    s2_exps = client.get("/experiments", headers=stu2).json()
+    assert len(s1_exps) == 2 and len(s2_exps) == 2
+
+    exp1_id = s1_exps[0]["id"]
+    sub1 = client.post(f"/experiments/{exp1_id}/submit", headers=stu1, json={"code": "print('A')", "result": "A"}).json()
+    sub2 = client.post(f"/experiments/{exp1_id}/submit", headers=stu2, json={"code": "print('B')", "result": "B"}).json()
+
+    # Alpha (ML-A) sees only Student A; Beta (ML-B + CNS-A) sees Student B (and Student A because Beta also has CNS-A)
+    alpha_subs = client.get("/submissions", headers=fac_a).json()
+    assert [s["student_reg_no"] for s in alpha_subs] == ["24091A0501"]
+    assert client.patch(f"/submissions/{sub2['id']}/review", headers=fac_a, json={"status": "approved", "comment": "no"}).status_code == 403
+    assert client.patch(f"/submissions/{sub1['id']}/review", headers=fac_a, json={"status": "approved", "comment": "ok"}).status_code == 200

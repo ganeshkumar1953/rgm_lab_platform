@@ -21,6 +21,7 @@ from auth import (
     get_current_user,
     get_current_user_and_token,
     get_user_for_2fa_setup,
+    get_user_for_password_change,
     hash_password,
     require_admin,
     require_faculty,
@@ -203,6 +204,7 @@ def _migrate_db() -> None:
             ("phone", "ALTER TABLE users ADD COLUMN phone VARCHAR"),
             ("is_activated", "ALTER TABLE users ADD COLUMN is_activated BOOLEAN NOT NULL DEFAULT 0"),
             ("activated_at", "ALTER TABLE users ADD COLUMN activated_at DATETIME"),
+            ("must_change_password", "ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"),
             ("token_version", "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"),
             ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret VARCHAR"),
             ("totp_pending_secret", "ALTER TABLE users ADD COLUMN totp_pending_secret VARCHAR"),
@@ -416,25 +418,57 @@ def _get_active_lab_ids(db: Session) -> set[int]:
     return {row[0] for row in rows}
 
 
+def _get_faculty_lab_ids(db: Session, faculty_id: int) -> set[int]:
+    """Return active lab IDs assigned to this faculty member across all active batches."""
+    return {lab_id for lab_id, _ in _get_faculty_lab_batch_pairs(db, faculty_id)}
+
+
+def _get_student_lab_ids(db: Session, student_id: int) -> set[int]:
+    """Return active lab IDs linked to any active batch the student is enrolled in."""
+    student_batches = _get_student_batch_ids(db, student_id)
+    if not student_batches:
+        return set()
+    rows = (
+        db.query(FacultyAssignment.lab_id)
+        .join(Lab, FacultyAssignment.lab_id == Lab.id)
+        .join(Batch, FacultyAssignment.batch_id == Batch.id)
+        .filter(
+            FacultyAssignment.batch_id.in_(student_batches),
+            FacultyAssignment.is_active.is_(True),
+            Lab.is_active.is_(True),
+            Batch.is_active.is_(True),
+        )
+        .distinct()
+        .all()
+    )
+    return {row[0] for row in rows}
+
+
 def _can_faculty_access_experiment(db: Session, faculty_id: int, exp: Experiment) -> bool:
-    """Return True iff the experiment is scoped to an active (lab, batch) assigned to faculty."""
-    if exp.lab_id is None or exp.batch_id is None:
+    """Return True if the experiment is scoped to the faculty's assigned lab/batch (or shared on their lab)."""
+    if exp.lab_id is None:
         return False
+    if exp.batch_id is None:
+        return exp.lab_id in _get_faculty_lab_ids(db, faculty_id)
     return (exp.lab_id, exp.batch_id) in _get_faculty_lab_batch_pairs(db, faculty_id)
 
 
 def _can_student_access_experiment(db: Session, student_id: int, exp: Experiment) -> bool:
-    """Return True iff the experiment is scoped to an active batch/lab for this student."""
-    if exp.lab_id is None or exp.batch_id is None:
+    """Return True if the experiment is scoped to an active batch/lab for this student (or shared on their lab)."""
+    if exp.lab_id is None:
         return False
+    if exp.batch_id is None:
+        return exp.lab_id in _get_student_lab_ids(db, student_id)
     if exp.batch_id not in _get_student_batch_ids(db, student_id):
         return False
     lab = db.query(Lab).filter(Lab.id == exp.lab_id).first()
     return lab is not None and lab.is_active
 
 
-def _validate_experiment_scope(db: Session, lab_id: int, batch_id: int) -> tuple[Lab, Batch]:
-    """Validate that lab and batch exist and are active for experiment scoping."""
+def _validate_experiment_scope(
+    db: Session, lab_id: int, batch_id: Optional[int]
+) -> tuple[Lab, Optional[Batch]]:
+    """Validate that lab (and optional batch) exist and are active for experiment scoping."""
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if lab is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lab not found")
@@ -443,6 +477,9 @@ def _validate_experiment_scope(db: Session, lab_id: int, batch_id: int) -> tuple
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot scope experiment to an inactive lab",
         )
+
+    if batch_id is None:
+        return lab, None
 
     batch = db.query(Batch).filter(Batch.id == batch_id).first()
     if batch is None:
@@ -609,6 +646,30 @@ def login(
 
     clear_login_lockout(db, identifier)
 
+    # Accounts with temporary passwords must change password before accessing normal endpoints
+    if user.must_change_password:
+        token = create_access_token(
+            user_id=user.id,
+            role=user.role,
+            token_version=user.token_version or 1,
+            scope="password_change",
+        )
+        log_security_event(
+            db,
+            event_type="login_password_change_required",
+            user_id=user.id,
+            identifier=user.reg_no,
+            ip_address=ip,
+            success=True,
+            detail="Issued restricted password_change token for temporary password",
+        )
+        return TokenResponse(
+            access_token=token,
+            expires_in=get_access_token_expire_minutes(user.role) * 60,
+            requires_2fa_setup=False,
+            requires_password_change=True,
+        )
+
     # Under AUTH_STRICT, faculty/admin without 2FA get a restricted 2fa_setup token
     if strict and user.role in ("faculty", "admin") and not user.totp_enabled:
         token = create_access_token(
@@ -748,7 +809,7 @@ def logout(
 def change_password(
     payload: ChangePasswordRequest,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_for_password_change),
     db: Session = Depends(get_db),
 ):
     """Change password for the logged-in user and revoke all active tokens."""
@@ -779,6 +840,7 @@ def change_password(
         ) from exc
 
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.must_change_password = False
     current_user.token_version = (current_user.token_version or 1) + 1
     log_security_event(
         db,
@@ -844,6 +906,7 @@ def reset_password(
         )
 
     user.password_hash = hash_password(payload.new_password)
+    user.must_change_password = False
     user.token_version = (user.token_version or 1) + 1
     clear_login_lockout(db, user.reg_no)
     log_security_event(
@@ -1350,13 +1413,16 @@ def list_experiments(
     if current_user.role == "student":
         batch_ids = _get_student_batch_ids(db, current_user.id)
         active_lab_ids = _get_active_lab_ids(db)
+        student_lab_ids = _get_student_lab_ids(db, current_user.id)
         visible_exps = [
             exp
             for exp in experiments
             if exp.lab_id is not None
-            and exp.batch_id is not None
-            and exp.batch_id in batch_ids
             and exp.lab_id in active_lab_ids
+            and (
+                (exp.batch_id is None and exp.lab_id in student_lab_ids)
+                or (exp.batch_id is not None and exp.batch_id in batch_ids)
+            )
         ]
         own_subs = (
             db.query(Submission)
@@ -1386,17 +1452,29 @@ def list_experiments(
             )
     elif current_user.role == "faculty":
         allowed_pairs = _get_faculty_lab_batch_pairs(db, current_user.id)
+        allowed_lab_ids = _get_faculty_lab_ids(db, current_user.id)
         allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
         visible_exps = [
             exp
             for exp in experiments
             if exp.lab_id is not None
-            and exp.batch_id is not None
-            and (exp.lab_id, exp.batch_id) in allowed_pairs
+            and (
+                (exp.batch_id is None and exp.lab_id in allowed_lab_ids)
+                or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
+            )
         ]
         for exp in visible_exps:
             if not allowed_student_ids:
                 count = 0
+            elif exp.batch_id is None:
+                count = (
+                    db.query(Submission)
+                    .filter(
+                        Submission.experiment_id == exp.id,
+                        Submission.student_id.in_(allowed_student_ids),
+                    )
+                    .count()
+                )
             else:
                 count = (
                     db.query(Submission)
@@ -1519,9 +1597,12 @@ def create_experiment(
 ):
     """Create a new lab experiment scoped to an assigned (lab, batch) (faculty only)."""
     active_pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
+    active_labs = _get_faculty_lab_ids(db, faculty.id)
     if payload.lab_id is None and payload.batch_id is None:
         if len(active_pairs) == 1:
             resolved_lab_id, resolved_batch_id = next(iter(active_pairs))
+        elif len(active_labs) == 1:
+            resolved_lab_id, resolved_batch_id = next(iter(active_labs)), None
         elif len(active_pairs) == 0:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1532,10 +1613,19 @@ def create_experiment(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Multiple active assignments found; specify lab_id and batch_id",
             )
-    elif payload.lab_id is None or payload.batch_id is None:
+    elif payload.lab_id is not None and payload.batch_id is None:
+        # Shared across all sections of lab_id
+        resolved_lab_id, resolved_batch_id = payload.lab_id, None
+        _validate_experiment_scope(db, resolved_lab_id, None)
+        if resolved_lab_id not in active_labs:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only create experiments for your assigned labs",
+            )
+    elif payload.lab_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide both lab_id and batch_id, or omit both when you have a single active assignment",
+            detail="Provide lab_id when specifying batch_id",
         )
     else:
         resolved_lab_id, resolved_batch_id = payload.lab_id, payload.batch_id
@@ -2091,12 +2181,15 @@ def list_submissions(
     if experiment_id is not None:
         query = query.filter(Submission.experiment_id == experiment_id)
 
+    allowed_lab_ids = _get_faculty_lab_ids(db, faculty.id)
     rows = [
         (sub, exp, stu)
         for sub, exp, stu in query.order_by(Submission.submitted_at.desc()).all()
         if exp.lab_id is not None
-        and exp.batch_id is not None
-        and (exp.lab_id, exp.batch_id) in allowed_pairs
+        and (
+            (exp.batch_id is None and exp.lab_id in allowed_lab_ids)
+            or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
+        )
     ]
     return [
         FacultySubmissionOut(
@@ -2331,7 +2424,9 @@ def _build_student_record_pdf_response(
 ) -> Response:
     """Build and return the A4 lab record PDF response for a specific student."""
     student_batch_ids = _get_student_batch_ids(db, student.id)
+    student_lab_ids = _get_student_lab_ids(db, student.id)
     active_lab_ids = _get_active_lab_ids(db)
+    allowed_labs = {l for l, _ in allowed_pairs} if allowed_pairs is not None else None
     all_rows = (
         db.query(Submission, Experiment)
         .join(Experiment, Submission.experiment_id == Experiment.id)
@@ -2347,10 +2442,19 @@ def _build_student_record_pdf_response(
         (sub, exp)
         for sub, exp in all_rows
         if exp.lab_id is not None
-        and exp.batch_id is not None
-        and exp.batch_id in student_batch_ids
         and exp.lab_id in active_lab_ids
-        and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
+        and (
+            (
+                exp.batch_id is None
+                and exp.lab_id in student_lab_ids
+                and (allowed_labs is None or exp.lab_id in allowed_labs)
+            )
+            or (
+                exp.batch_id is not None
+                and exp.batch_id in student_batch_ids
+                and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
+            )
+        )
     ]
 
     if not rows:

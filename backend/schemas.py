@@ -39,6 +39,7 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     expires_in: int = 900
     requires_2fa_setup: bool = False
+    requires_password_change: bool = False
 
 
 class UserOut(BaseModel):
@@ -53,6 +54,7 @@ class UserOut(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     is_activated: bool = False
+    must_change_password: bool = False
     totp_enabled: bool = False
 
 
@@ -95,45 +97,6 @@ class QueueStatusOut(BaseModel):
     max_active_per_user: int
 
 
-class NotificationOut(BaseModel):
-    """In-app notification representation."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    recipient_id: int
-    type: str
-    title: str
-    message: str
-    related_entity_type: Optional[str] = None
-    related_entity_id: Optional[int] = None
-    is_read: bool
-    read_at: Optional[datetime] = None
-    created_at: datetime
-
-
-class NotificationListOut(BaseModel):
-    """Paginated notification list with total and unread counts."""
-
-    items: list[NotificationOut]
-    total: int
-    unread_count: int
-    limit: int
-    offset: int
-
-
-class UnreadCountOut(BaseModel):
-    """Unread notification count."""
-
-    unread_count: int
-
-
-class MarkAllReadOut(BaseModel):
-    """Result of marking all notifications as read."""
-
-    marked_count: int
-
-
 class ExperimentCreate(BaseModel):
     """Payload for POST /experiments (faculty only)."""
 
@@ -157,7 +120,7 @@ class ExperimentScopeUpdate(BaseModel):
     """Payload for PATCH /admin/experiments/{experiment_id}/scope (admin only)."""
 
     lab_id: int = Field(..., ge=1)
-    batch_id: int = Field(..., ge=1)
+    batch_id: Optional[int] = Field(default=None, ge=1)
 
 
 class SubmissionOut(BaseModel):

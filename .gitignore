@@ -235,6 +235,8 @@ node_modules/
 # Local student import CSV and generated passwords
 backend/students.csv
 backend/passwords.csv
+backend/faculty.csv
+backend/faculty_allocation.csv
 
 # Database backups
 backups/

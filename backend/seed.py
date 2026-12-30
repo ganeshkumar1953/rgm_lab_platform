@@ -69,8 +69,11 @@ SEED_EXPERIMENTS = [
 
 
 def seed_users(db: Session) -> None:
-    """Insert seeded accounts if they do not already exist."""
+    """Insert seeded admin and (when no faculty exist yet) demo faculty account."""
+    has_faculty = db.query(User.id).filter(User.role == "faculty").first() is not None
     for entry in SEED_USERS:
+        if entry["role"] == "faculty" and has_faculty:
+            continue
         existing = db.query(User).filter(User.reg_no == entry["reg_no"]).first()
         if existing is None:
             db.add(

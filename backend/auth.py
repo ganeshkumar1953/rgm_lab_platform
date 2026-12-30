@@ -127,6 +127,7 @@ def _resolve_user_from_token(
     credentials: HTTPAuthorizationCredentials,
     db: Session,
     allow_2fa_setup: bool = False,
+    allow_password_change: bool = False,
 ) -> tuple[User, dict]:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -164,6 +165,12 @@ def _resolve_user_from_token(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="2FA enrollment required for faculty and admin accounts",
             )
+    elif scope == "password_change":
+        if not allow_password_change:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required before accessing this resource",
+            )
     elif scope != "access":
         raise unauthorized
 
@@ -184,7 +191,20 @@ def get_current_user_and_token(
     db: Session = Depends(get_db),
 ) -> tuple[User, dict]:
     """Return both the authenticated user and decoded JWT payload (used by logout)."""
-    return _resolve_user_from_token(credentials, db, allow_2fa_setup=True)
+    return _resolve_user_from_token(
+        credentials, db, allow_2fa_setup=True, allow_password_change=True
+    )
+
+
+def get_user_for_password_change(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """Allow normal access tokens and restricted password_change tokens for password updates."""
+    user, _ = _resolve_user_from_token(
+        credentials, db, allow_password_change=True
+    )
+    return user
 
 
 def get_user_for_2fa_setup(
