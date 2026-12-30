@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import PortalShell, { HeroBanner } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
   changePassword,
@@ -178,53 +179,26 @@ export default function StudentPage({ user, onLogout }) {
     .join("");
 
   return (
-    <div className="lab-page">
-      <header className="lab-header">
-        <div className="lab-brand">
-          <span className="lab-title">College Lab Platform</span>
-        </div>
-        <div className="header-right">
-          <button
-            type="button"
-            className="profile-chip"
-            onClick={() => setActiveNav("account")}
-            title="View Account"
-          >
-            <span className="profile-avatar" aria-hidden="true">
-              {initials}
-            </span>
-            <span className="lab-user">
-              {user.name} <span className="role-badge">{user.role}</span>
-            </span>
-          </button>
-          <button type="button" className="header-logout-btn" onClick={onLogout}>
-            Logout
-          </button>
-        </div>
-      </header>
-
-      <div className="student-shell">
-        <aside className="sidebar" aria-label="Student navigation">
-          <nav className="sidebar-nav">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className={`sidebar-item ${activeNav === item.key ? "sidebar-item-active" : ""}`}
-                onClick={() => setActiveNav(item.key)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        <main className="student-main">
+    <PortalShell
+      portalLabel="Student Portal"
+      user={user}
+      navItems={NAV_ITEMS}
+      activeNav={activeNav}
+      onSelectNav={setActiveNav}
+      onLogout={onLogout}
+    >
           {error && <div className="error">{error}</div>}
 
           {activeNav === "home" && (
             <>
-              <h2 className="section-title">Student Home</h2>
+              <HeroBanner
+                badge="Student Portal"
+                title={`Welcome, ${user.name}`}
+                subtitle={`Registration No. ${user.reg_no}`}
+                asideLabel="Lab Session"
+                asideTitle={sessionStatus?.open_labs?.length ? sessionStatus.open_labs[0].lab_name : "No active session"}
+                asideSub={sessionStatus?.open_labs?.length ? `Period ends at ${sessionStatus.open_labs[0].end_time}` : "Labs open during timetabled periods"}
+              />
               {sessionStatus?.timetable_configured && (
                 <div className="session-banner">
                   {sessionStatus.is_holiday && sessionStatus.open_labs.length === 0 ? (
@@ -454,8 +428,6 @@ export default function StudentPage({ user, onLogout }) {
               </div>
             </>
           )}
-        </main>
-      </div>
-    </div>
+    </PortalShell>
   );
 }

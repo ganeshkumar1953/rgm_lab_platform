@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import PortalShell, { HeroBanner } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
   changePassword,
@@ -361,72 +362,57 @@ export default function AdminPage({ user, onLogout }) {
   const initials = (user.name || "A").slice(0, 2).toUpperCase();
 
   return (
-    <div className="lab-page">
-      <header className="lab-header">
-        <div className="lab-brand">
-          <span className="lab-title">College Lab Platform · Admin</span>
-        </div>
-        <div className="header-right">
-          <button
-            type="button"
-            className="profile-chip"
-            onClick={() => setActiveNav("account")}
-          >
-            <span className="profile-avatar" aria-hidden="true">{initials}</span>
-            <span className="lab-user">
-              {user.name} <span className="role-badge">{user.role}</span>
-            </span>
-          </button>
-          <button type="button" className="header-logout-btn" onClick={onLogout}>
-            Logout
-          </button>
-        </div>
-      </header>
-
-      <div className="student-shell">
-        <aside className="sidebar" aria-label="Admin navigation">
-          <nav className="sidebar-nav">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className={`sidebar-item ${activeNav === item.key ? "sidebar-item-active" : ""}`}
-                onClick={() => {
-                  setActiveNav(item.key);
-                  setError("");
-                  setNotice("");
-                }}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        <main className="student-main">
+    <PortalShell
+      portalLabel="Admin Portal"
+      user={user}
+      navItems={NAV_ITEMS}
+      activeNav={activeNav}
+      onSelectNav={(key) => { setActiveNav(key); setNotice(""); setError(""); }}
+      onLogout={onLogout}
+    >
           {error && <div className="error">{error}</div>}
           {notice && <div className="success-msg">{notice}</div>}
 
           {activeNav === "progress" && (
             <>
-              <h2 className="section-title">Lab & Section Progress</h2>
-              <div className="item-list">
-                {progress.map((row) => (
-                  <div key={`${row.lab_id}:${row.batch_id}`} className="item-card">
-                    <div className="item-card-top">
-                      <div>
-                        <span className="exp-number">{row.lab_code} · {row.batch_name}</span>
-                        <h3 className="item-title">{row.lab_name}</h3>
-                        <span className="muted-sm">
-                          Students: {row.student_count} · Experiments: {row.experiment_count} ·
-                          Submitted: {row.submitted_count} · Approved: {row.approved_count} ·
-                          Changes Requested: {row.changes_requested_count}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-                {progress.length === 0 && <p className="muted-sm">No active lab sections yet.</p>}
+              <HeroBanner
+                badge="Admin Portal"
+                title="Lab & Section Progress"
+                subtitle="Submission and approval status across all active sections"
+                asideLabel="Active Sections"
+                asideTitle={String(progress.length)}
+                asideSub={`${users.length} user(s) loaded`}
+              />
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Lab</th>
+                      <th>Section</th>
+                      <th>Students</th>
+                      <th>Experiments</th>
+                      <th>Submitted</th>
+                      <th>Approved</th>
+                      <th>Changes Requested</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {progress.map((row) => (
+                      <tr key={`${row.lab_id}:${row.batch_id}`}>
+                        <td><strong>{row.lab_code}</strong> · {row.lab_name}</td>
+                        <td>{row.batch_name}</td>
+                        <td>{row.student_count}</td>
+                        <td>{row.experiment_count}</td>
+                        <td>{row.submitted_count}</td>
+                        <td>{row.approved_count}</td>
+                        <td>{row.changes_requested_count}</td>
+                      </tr>
+                    ))}
+                    {progress.length === 0 && (
+                      <tr><td colSpan={7} className="muted-sm">No active lab sections yet.</td></tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </>
           )}
@@ -473,14 +459,23 @@ export default function AdminPage({ user, onLogout }) {
                     <option value="admin">Admin</option>
                   </select>
                 </div>
-                <div className="item-list">
-                  {users.slice(0, 60).map((u) => (
-                    <div key={u.id} className="item-card">
-                      <span className="exp-number">{u.reg_no} · {u.role}</span>
-                      <h3 className="item-title">{u.name}</h3>
-                      <span className="muted-sm">{u.email || "No email"} {u.phone ? `· ${u.phone}` : ""}</span>
-                    </div>
-                  ))}
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr><th>ID</th><th>Name</th><th>Role</th><th>Email</th><th>Phone</th></tr>
+                    </thead>
+                    <tbody>
+                      {users.slice(0, 60).map((u) => (
+                        <tr key={u.id}>
+                          <td className="mono">{u.reg_no}</td>
+                          <td>{u.name}</td>
+                          <td>{u.role}</td>
+                          <td>{u.email || "—"}</td>
+                          <td>{u.phone || "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </section>
             </div>
@@ -688,8 +683,6 @@ export default function AdminPage({ user, onLogout }) {
               </form>
             </section>
           )}
-        </main>
-      </div>
-    </div>
+    </PortalShell>
   );
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import PortalShell, { HeroBanner } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
   changePassword,
@@ -350,58 +351,27 @@ export default function FacultyPage({ user, onLogout }) {
     .join("");
 
   return (
-    <div className="lab-page">
-      <header className="lab-header">
-        <div className="lab-brand">
-          <span className="lab-title">College Lab Platform</span>
-        </div>
-        <div className="header-right">
-          <button
-            type="button"
-            className="profile-chip"
-            onClick={() => setActiveNav("account")}
-            title="View Account"
-          >
-            <span className="profile-avatar" aria-hidden="true">
-              {initials}
-            </span>
-            <span className="lab-user">
-              {user.name} <span className="role-badge">{user.role}</span>
-            </span>
-          </button>
-          <button type="button" className="header-logout-btn" onClick={onLogout}>
-            Logout
-          </button>
-        </div>
-      </header>
-
-      <div className="student-shell">
-        <aside className="sidebar" aria-label="Faculty navigation">
-          <nav className="sidebar-nav">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className={`sidebar-item ${activeNav === item.key ? "sidebar-item-active" : ""}`}
-                onClick={() => {
-                  setActiveNav(item.key);
-                  setNotice("");
-                  setError("");
-                }}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        <main className="student-main">
+    <PortalShell
+      portalLabel="Faculty Portal"
+      user={user}
+      navItems={NAV_ITEMS}
+      activeNav={activeNav}
+      onSelectNav={(key) => { setActiveNav(key); setNotice(""); setError(""); }}
+      onLogout={onLogout}
+    >
           {error && <div className="error">{error}</div>}
           {notice && <div className="success-msg">{notice}</div>}
 
           {activeNav === "home" && (
             <>
-              <h2 className="section-title">Faculty Home</h2>
+              <HeroBanner
+                badge="Faculty Portal"
+                title={`Welcome, ${user.name}`}
+                subtitle={`${sections.length} assigned section(s) · ${experiments.length} experiment(s)`}
+                asideLabel="Pending Approvals"
+                asideTitle={String(pendingCount)}
+                asideSub="Submissions awaiting review"
+              />
               {sections.length > 0 && (
                 <div className="session-banner">
                   Assigned sections:{" "}
@@ -899,32 +869,41 @@ export default function FacultyPage({ user, onLogout }) {
               {students.length === 0 ? (
                 <p className="muted-sm">No students in your assigned sections yet.</p>
               ) : (
-                <div className="item-list">
-                  {students.map((stu) => (
-                    <div key={stu.id} className="item-card">
-                      <div className="item-card-top">
-                        <div>
-                          <span className="exp-number">
-                            {stu.reg_no} · {stu.batch_names.join(", ")}
-                          </span>
-                          <h3 className="item-title">{stu.name}</h3>
-                          <span className="muted-sm">
-                            {stu.email || "No email"} · Submitted: {stu.submitted_count} · Approved:{" "}
-                            {stu.approved_count}/{stu.total_experiments}
-                          </span>
-                        </div>
-                        <div className="item-actions">
-                          <button
-                            type="button"
-                            className="primary-sm-btn"
-                            onClick={() => handleDownloadStudentRecord(stu)}
-                          >
-                            Download Record
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Reg. No</th>
+                        <th>Student</th>
+                        <th>Section</th>
+                        <th>Email</th>
+                        <th>Submitted</th>
+                        <th>Approved</th>
+                        <th>Record</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {students.map((stu) => (
+                        <tr key={stu.id}>
+                          <td className="mono">{stu.reg_no}</td>
+                          <td>{stu.name}</td>
+                          <td>{stu.batch_names.join(", ")}</td>
+                          <td>{stu.email || "—"}</td>
+                          <td>{stu.submitted_count}</td>
+                          <td>{stu.approved_count}/{stu.total_experiments}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="primary-sm-btn"
+                              onClick={() => handleDownloadStudentRecord(stu)}
+                            >
+                              Download Record
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </section>
@@ -999,8 +978,6 @@ export default function FacultyPage({ user, onLogout }) {
               </div>
             </>
           )}
-        </main>
-      </div>
-    </div>
+    </PortalShell>
   );
 }

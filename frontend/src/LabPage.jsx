@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import Editor, { loader } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import editorWorker from "monaco-editor/editor/editor.worker?worker";
+import { BrandLogo } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
   fetchStudentDraft,
@@ -192,7 +193,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
   const busy = running || submitting;
 
   return (
-    <div className="lab-page">
+    <div className="lab-page lab-themed">
       {toast && (
         <div
           className={`toast toast-${toast.type}`}
@@ -205,6 +206,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
 
       <header className="lab-header">
         <div className="lab-brand">
+          <BrandLogo compact />
           <button type="button" className="back-btn" onClick={onBack}>
             ← Experiments
           </button>
