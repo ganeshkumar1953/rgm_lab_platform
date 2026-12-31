@@ -144,6 +144,26 @@ def _force_remove_container(container_name: str) -> None:
         pass
 
 
+def _ensure_container_removed(container_name: str) -> None:
+    """Force-remove a container and briefly wait until Docker confirms it is gone."""
+    if not container_name.startswith(CONTAINER_PREFIX):
+        return
+    for _ in range(6):
+        _force_remove_container(container_name)
+        try:
+            check = subprocess.run(
+                ["docker", "ps", "-a", "-q", "--filter", f"name=^{container_name}$"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if not check.stdout.strip():
+                return
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return
+        time.sleep(0.15)
+
+
 def cleanup_abandoned_containers() -> int:
     """Remove abandoned containers whose name starts with `lab-run-`.
 
@@ -380,4 +400,4 @@ def run_python_code(
             ) from exc
         finally:
             # Guarantee no leftover container remains even after errors/interrupts
-            _force_remove_container(container_name)
+            _ensure_container_removed(container_name)

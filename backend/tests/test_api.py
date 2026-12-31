@@ -3029,6 +3029,18 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
     )
     assert appr.status_code == 200, appr.text
 
+    # Lock the other experiments in CS301 so Exp 3 is the only unlocked one, then download PDF
+    for other_exp in client.get("/experiments", headers=fac).json():
+        if other_exp["id"] != exp_id:
+            assert (
+                client.put(
+                    f"/experiments/{other_exp['id']}/unlock",
+                    headers=fac,
+                    json={"batch_id": s1["batch_id"], "is_unlocked": False},
+                ).status_code
+                == 200
+            )
+
     pdf = client.get("/record/pdf", headers=stu)
     assert pdf.status_code == 200, pdf.text
     assert pdf.content.startswith(b"%PDF")

@@ -239,8 +239,9 @@ class ExperimentSummaryOut(BaseModel):
     my_status: Optional[Literal["not_started", "submitted", "approved", "changes_requested"]] = None
     my_faculty_comment: Optional[str] = None
     my_submitted_at: Optional[datetime] = None
-    # Faculty-specific field (None for students)
+    # Faculty-specific fields (None/empty for students)
     submission_count: Optional[int] = None
+    unlock_states: dict[int, bool] = Field(default_factory=dict)
 
 
 class ExperimentDetailOut(BaseModel):

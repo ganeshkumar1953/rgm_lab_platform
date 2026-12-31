@@ -1885,6 +1885,16 @@ def list_experiments(
                 or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
             )
         ]
+        visible_exp_ids = [exp.id for exp in visible_exps]
+        unlock_rows = (
+            db.query(ExperimentUnlock)
+            .filter(ExperimentUnlock.experiment_id.in_(visible_exp_ids))
+            .all()
+            if visible_exp_ids
+            else []
+        )
+        unlock_map = {(r.experiment_id, r.batch_id): bool(r.is_unlocked) for r in unlock_rows}
+
         for exp in visible_exps:
             if not allowed_student_ids:
                 count = 0
@@ -1912,6 +1922,15 @@ def list_experiments(
                     )
                     .count()
                 )
+            exp_batches = (
+                [b for l, b in allowed_pairs if l == exp.lab_id]
+                if exp.batch_id is None
+                else [exp.batch_id]
+            )
+            unlock_states = {
+                b_id: unlock_map.get((exp.id, b_id), True)
+                for b_id in exp_batches
+            }
             items.append(
                 ExperimentSummaryOut(
                     id=exp.id,
@@ -1925,6 +1944,7 @@ def list_experiments(
                     batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     submission_count=count,
+                    unlock_states=unlock_states,
                 )
             )
     else:

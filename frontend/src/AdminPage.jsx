@@ -51,6 +51,8 @@ export default function AdminPage({ user, onLogout }) {
   const [progress, setProgress] = useState([]);
   const [users, setUsers] = useState([]);
   const [roleFilter, setRoleFilter] = useState("");
+  const [userSearch, setUserSearch] = useState("");
+  const [userPage, setUserPage] = useState(1);
   const [labs, setLabs] = useState([]);
   const [batches, setBatches] = useState([]);
   const [assignments, setAssignments] = useState([]);
@@ -359,6 +361,23 @@ export default function AdminPage({ user, onLogout }) {
   }
 
   const facultyList = users.filter((u) => u.role === "faculty");
+  const USER_PAGE_SIZE = 50;
+  const searchLower = userSearch.trim().toLowerCase();
+  const filteredUsers = searchLower
+    ? users.filter(
+        (u) =>
+          (u.reg_no || "").toLowerCase().includes(searchLower) ||
+          (u.name || "").toLowerCase().includes(searchLower) ||
+          (u.email || "").toLowerCase().includes(searchLower) ||
+          (u.phone || "").toLowerCase().includes(searchLower)
+      )
+    : users;
+  const totalUserPages = Math.max(1, Math.ceil(filteredUsers.length / USER_PAGE_SIZE));
+  const safeUserPage = Math.min(userPage, totalUserPages);
+  const pagedUsers = filteredUsers.slice(
+    (safeUserPage - 1) * USER_PAGE_SIZE,
+    safeUserPage * USER_PAGE_SIZE
+  );
   const initials = (user.name || "A").slice(0, 2).toUpperCase();
 
   return (
@@ -449,15 +468,37 @@ export default function AdminPage({ user, onLogout }) {
                 </form>
               </section>
 
-              <section>
+              <section style={{ minWidth: 0 }}>
                 <div className="toolbar-row">
-                  <h2 className="section-title" style={{ marginBottom: 0 }}>Users ({users.length})</h2>
-                  <select className="dark-select" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}>
-                    <option value="">All roles</option>
-                    <option value="faculty">Faculty</option>
-                    <option value="student">Student</option>
-                    <option value="admin">Admin</option>
-                  </select>
+                  <h2 className="section-title" style={{ marginBottom: 0 }}>
+                    Users ({filteredUsers.length}{filteredUsers.length !== users.length ? ` of ${users.length}` : ""})
+                  </h2>
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <input
+                      type="search"
+                      className="dark-input"
+                      style={{ width: "220px" }}
+                      placeholder="Search ID, name, email..."
+                      value={userSearch}
+                      onChange={(e) => {
+                        setUserSearch(e.target.value);
+                        setUserPage(1);
+                      }}
+                    />
+                    <select
+                      className="dark-select"
+                      value={roleFilter}
+                      onChange={(e) => {
+                        setRoleFilter(e.target.value);
+                        setUserPage(1);
+                      }}
+                    >
+                      <option value="">All roles</option>
+                      <option value="faculty">Faculty</option>
+                      <option value="student">Student</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                  </div>
                 </div>
                 <div className="table-wrap">
                   <table className="data-table">
@@ -465,7 +506,7 @@ export default function AdminPage({ user, onLogout }) {
                       <tr><th>ID</th><th>Name</th><th>Role</th><th>Email</th><th>Phone</th></tr>
                     </thead>
                     <tbody>
-                      {users.slice(0, 60).map((u) => (
+                      {pagedUsers.map((u) => (
                         <tr key={u.id}>
                           <td className="mono">{u.reg_no}</td>
                           <td>{u.name}</td>
@@ -474,9 +515,38 @@ export default function AdminPage({ user, onLogout }) {
                           <td>{u.phone || "—"}</td>
                         </tr>
                       ))}
+                      {pagedUsers.length === 0 && (
+                        <tr><td colSpan={5} className="muted-sm">No matching users found.</td></tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
+                {totalUserPages > 1 && (
+                  <div className="toolbar-row" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+                    <span className="muted-sm">
+                      Showing {(safeUserPage - 1) * USER_PAGE_SIZE + 1}–{Math.min(safeUserPage * USER_PAGE_SIZE, filteredUsers.length)} of {filteredUsers.length}
+                    </span>
+                    <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="secondary-sm-btn"
+                        disabled={safeUserPage <= 1}
+                        onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                      >
+                        Prev
+                      </button>
+                      <span className="muted-sm">Page {safeUserPage} of {totalUserPages}</span>
+                      <button
+                        type="button"
+                        className="secondary-sm-btn"
+                        disabled={safeUserPage >= totalUserPages}
+                        onClick={() => setUserPage((p) => Math.min(totalUserPages, p + 1))}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </section>
             </div>
           )}

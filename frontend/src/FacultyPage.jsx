@@ -212,6 +212,7 @@ export default function FacultyPage({ user, onLogout }) {
     try {
       await setExperimentUnlock(token, experimentId, batchId, isUnlocked);
       setNotice(isUnlocked ? "Experiment unlocked for section." : "Experiment locked for section.");
+      await loadAll();
     } catch (err) {
       setError(err.message);
     }
@@ -562,25 +563,33 @@ export default function FacultyPage({ user, onLogout }) {
                           <div className="item-actions" style={{ marginTop: "0.55rem" }}>
                             {sections
                               .filter((s) => s.lab_id === exp.lab_id)
-                              .map((s) => (
-                                <span key={s.batch_id} style={{ display: "inline-flex", gap: "0.3rem", alignItems: "center" }}>
-                                  <span className="muted-sm">{s.batch_name}:</span>
-                                  <button
-                                    type="button"
-                                    className="secondary-sm-btn"
-                                    onClick={() => handleToggleUnlock(exp.id, s.batch_id, true)}
-                                  >
-                                    Unlock
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="secondary-sm-btn"
-                                    onClick={() => handleToggleUnlock(exp.id, s.batch_id, false)}
-                                  >
-                                    Lock
-                                  </button>
-                                </span>
-                              ))}
+                              .map((s) => {
+                                const isUnlocked = exp.unlock_states?.[s.batch_id] ?? true;
+                                return (
+                                  <span key={s.batch_id} style={{ display: "inline-flex", gap: "0.35rem", alignItems: "center" }}>
+                                    <span className="muted-sm">{s.batch_name}:</span>
+                                    <span className={`status-badge ${isUnlocked ? "status-approved" : "status-changes_requested"}`}>
+                                      {isUnlocked ? "Unlocked" : "Locked"}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className={isUnlocked ? "primary-sm-btn" : "secondary-sm-btn"}
+                                      disabled={isUnlocked}
+                                      onClick={() => handleToggleUnlock(exp.id, s.batch_id, true)}
+                                    >
+                                      Unlock
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={!isUnlocked ? "primary-sm-btn" : "secondary-sm-btn"}
+                                      disabled={!isUnlocked}
+                                      onClick={() => handleToggleUnlock(exp.id, s.batch_id, false)}
+                                    >
+                                      Lock
+                                    </button>
+                                  </span>
+                                );
+                              })}
                           </div>
                         )}
                       </div>
