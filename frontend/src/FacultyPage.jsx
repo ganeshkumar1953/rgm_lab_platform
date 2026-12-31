@@ -101,6 +101,9 @@ export default function FacultyPage({ user, onLogout }) {
       if (secList.length > 0 && !reschedSection) {
         setReschedSection(`${secList[0].lab_id}:${secList[0].batch_id}`);
       }
+      if (secList.length === 1 && !selectedLabBatch) {
+        setSelectedLabBatch(`${secList[0].lab_id}:${secList[0].batch_id}`);
+      }
 
       const initialDates = {};
       for (const exp of expList) {
@@ -415,8 +418,9 @@ export default function FacultyPage({ user, onLogout }) {
                           className="dark-select"
                           value={selectedLabBatch}
                           onChange={(e) => setSelectedLabBatch(e.target.value)}
+                          required
                         >
-                          <option value="">Auto / Shared lab</option>
+                          <option value="">Select section...</option>
                           {sections.map((s) => (
                             <option key={`${s.lab_id}:${s.batch_id}`} value={`${s.lab_id}:${s.batch_id}`}>
                               {s.lab_name} — {s.batch_name}

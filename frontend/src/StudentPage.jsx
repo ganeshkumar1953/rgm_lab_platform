@@ -99,13 +99,13 @@ export default function StudentPage({ user, onLogout }) {
     loadData();
   }
 
-  async function handleDownloadRecord() {
+  async function handleDownloadRecord(labId = null) {
     const token = localStorage.getItem(TOKEN_KEY);
     if (!token) return;
     setDownloading(true);
     setError("");
     try {
-      await downloadRecord(token, user.reg_no);
+      await downloadRecord(token, user.reg_no, labId);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -240,79 +240,110 @@ export default function StudentPage({ user, onLogout }) {
             </>
           )}
 
-          {activeNav === "labs" && (
-            <>
-              <div className="toolbar-row">
-                <h2 className="section-title" style={{ marginBottom: 0 }}>
-                  Lab Experiments
-                </h2>
-                <div className="item-actions">
-                  {downloadBlockReason && (
-                    <span className="muted-sm">{downloadBlockReason}</span>
-                  )}
-                  <button
-                    type="button"
-                    className="primary-sm-btn"
-                    onClick={handleDownloadRecord}
-                    disabled={downloading || loading || Boolean(downloadBlockReason)}
-                    title={downloadBlockReason || "Download your lab record PDF"}
-                  >
-                    {downloading ? "Downloading..." : "Download Record"}
-                  </button>
-                </div>
-              </div>
+          {activeNav === "labs" && (() => {
+            const labGroupsMap = new Map();
+            for (const exp of experiments) {
+              const key = exp.lab_id ?? "other";
+              if (!labGroupsMap.has(key)) {
+                labGroupsMap.set(key, {
+                  labId: exp.lab_id,
+                  label: exp.lab_code && exp.lab_name ? `${exp.lab_code} — ${exp.lab_name}` : exp.lab_name || exp.lab_code || "Lab Experiments",
+                  exps: [],
+                });
+              }
+              labGroupsMap.get(key).exps.push(exp);
+            }
+            const labGroups = Array.from(labGroupsMap.values()).map((g) => ({
+              ...g,
+              exps: [...g.exps].sort((a, b) => a.number - b.number),
+            }));
 
-              {loading && <p className="muted-sm">Loading experiments...</p>}
-              {!loading && experiments.length === 0 && (
-                <p className="muted-sm">
-                  {sessionStatus?.timetable_configured && sessionStatus.open_labs.length === 0
-                    ? "No active timetabled lab session is open right now."
-                    : "No unlocked experiments available yet."}
-                </p>
-              )}
+            return (
+              <>
+                <h2 className="section-title">Lab Experiments</h2>
+                {loading && <p className="muted-sm">Loading experiments...</p>}
+                {!loading && experiments.length === 0 && (
+                  <p className="muted-sm">
+                    {sessionStatus?.timetable_configured && sessionStatus.open_labs.length === 0
+                      ? "No active timetabled lab session is open right now."
+                      : "No unlocked experiments available yet."}
+                  </p>
+                )}
 
-              <div className="item-list">
-                {experiments.map((exp) => {
-                  const statusKey = exp.my_status || "not_started";
+                {labGroups.map((group) => {
+                  const gApproved = group.exps.filter((e) => e.my_status === "approved");
+                  const gMissingDates = gApproved.filter((e) => !e.experiment_date);
+                  let blockReason = "";
+                  if (gApproved.length === 0) {
+                    blockReason = "At least one approved experiment is required.";
+                  } else if (gApproved.length < group.exps.length) {
+                    blockReason = `All ${group.exps.length} lab experiments must be approved (${gApproved.length}/${group.exps.length}).`;
+                  } else if (gMissingDates.length > 0) {
+                    blockReason = `Missing experiment date for Exp ${gMissingDates.map((e) => e.number).join(", ")}.`;
+                  }
                   return (
-                    <div key={exp.id} className="item-card">
-                      <div className="item-card-top">
-                        <div>
-                          <span className="exp-number">
-                            Exp {exp.number}
-                            {exp.experiment_date ? ` · ${exp.experiment_date}` : " · Date not set"}
-                          </span>
-                          <h3 className="item-title">{exp.title}</h3>
-                          <p className="item-desc">{exp.aim}</p>
-                          {exp.my_faculty_comment && (
-                            <div className="comment-inline">
-                              <strong>Faculty comment:</strong> {exp.my_faculty_comment}
-                            </div>
-                          )}
-                        </div>
+                    <section key={String(group.labId)} style={{ marginBottom: "1.5rem" }}>
+                      <div className="toolbar-row">
+                        <h3 className="section-title" style={{ marginBottom: 0 }}>{group.label}</h3>
                         <div className="item-actions">
-                          <span className={`status-badge status-${statusKey}`}>
-                            {STATUS_LABELS[statusKey]}
-                          </span>
+                          {blockReason && <span className="muted-sm">{blockReason}</span>}
                           <button
                             type="button"
                             className="primary-sm-btn"
-                            onClick={() => handleOpen(exp.id)}
+                            onClick={() => handleDownloadRecord(group.labId)}
+                            disabled={downloading || loading || Boolean(blockReason)}
+                            title={blockReason || "Download your lab record PDF"}
                           >
-                            {statusKey === "not_started"
-                              ? "Open"
-                              : statusKey === "approved"
-                                ? "View"
-                                : "View / Resubmit"}
+                            {downloading ? "Downloading..." : "Download Record"}
                           </button>
                         </div>
                       </div>
-                    </div>
+                      <div className="item-list">
+                        {group.exps.map((exp) => {
+                          const statusKey = exp.my_status || "not_started";
+                          return (
+                            <div key={exp.id} className="item-card">
+                              <div className="item-card-top">
+                                <div>
+                                  <span className="exp-number">
+                                    Exp {exp.number}
+                                    {exp.experiment_date ? ` · ${exp.experiment_date}` : " · Date not set"}
+                                  </span>
+                                  <h3 className="item-title">{exp.title}</h3>
+                                  <p className="item-desc">{exp.aim}</p>
+                                  {exp.my_faculty_comment && (
+                                    <div className="comment-inline">
+                                      <strong>Faculty comment:</strong> {exp.my_faculty_comment}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="item-actions">
+                                  <span className={`status-badge status-${statusKey}`}>
+                                    {STATUS_LABELS[statusKey]}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="primary-sm-btn"
+                                    onClick={() => handleOpen(exp.id)}
+                                  >
+                                    {statusKey === "not_started"
+                                      ? "Open"
+                                      : statusKey === "approved"
+                                        ? "View"
+                                        : "View / Resubmit"}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
                   );
                 })}
-              </div>
-            </>
-          )}
+              </>
+            );
+          })()}
 
           {activeNav === "submissions" && (
             <>

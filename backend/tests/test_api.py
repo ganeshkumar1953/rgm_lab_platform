@@ -1260,13 +1260,27 @@ def test_faculty_cross_batch_isolation_and_record_pdf_access(client: TestClient)
     stu1 = _auth_header(client, "24091A0501", "student123")
     stu2 = _auth_header(client, "24091A0502", "student123")
 
-    # Scope Exp 1 to CSE-A and Exp 2 to CSE-B
+    # Scope Exp 1 to CSE-A and have FAC002 create Exp 2 in CSE-B
     seeded = client.get("/experiments", headers=adm).json()
-    exp1_id, exp2_id = seeded[0]["id"], seeded[1]["id"]
+    exp1_id = seeded[0]["id"]
     _scope_experiment(client, exp1_id, info1["lab"]["id"], info1["batch"]["id"])
-    _scope_experiment(client, exp2_id, info2["lab"]["id"], info2["batch"]["id"])
     client.patch(f"/experiments/{exp1_id}", headers=fac1, json={"experiment_date": "2026-07-02"})
-    client.patch(f"/experiments/{exp2_id}", headers=fac2, json={"experiment_date": "2026-07-02"})
+    exp2_resp = client.post(
+        "/experiments",
+        headers=fac2,
+        json={
+            "number": 2,
+            "title": "CSE-B Exp 2",
+            "aim": "Aim 2",
+            "description": "Desc 2",
+            "algorithm": "Alg 2",
+            "experiment_date": "2026-07-02",
+            "lab_id": info2["lab"]["id"],
+            "batch_id": info2["batch"]["id"],
+        },
+    )
+    assert exp2_resp.status_code == 201, exp2_resp.text
+    exp2_id = exp2_resp.json()["id"]
 
     # Each student sees only their own batch's experiment
     assert [e["id"] for e in client.get("/experiments", headers=stu1).json()] == [exp1_id]
@@ -2945,7 +2959,7 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
     assert created.json()["lab_id"] == s1["lab_id"]
     assert created.json()["batch_id"] == s1["batch_id"]
 
-    # Partial scope (batch_id without lab_id) -> 400; lab_id without batch_id -> 201 (lab-shared)
+    # Partial scope (batch_id without lab_id, or lab_id without batch_id) -> 400
     assert (
         client.post(
             "/experiments",
@@ -2962,22 +2976,22 @@ def test_setup_default_batch_auto_scope_password_rotation_and_record_flow(client
         ).status_code
         == 400
     )
-    shared_created = client.post(
-        "/experiments",
-        headers=fac,
-        json={
-            "number": 4,
-            "title": "Lab Shared Scope",
-            "aim": "a",
-            "description": "d",
-            "algorithm": "alg",
-            "experiment_date": "2026-07-21",
-            "lab_id": s1["lab_id"],
-        },
+    assert (
+        client.post(
+            "/experiments",
+            headers=fac,
+            json={
+                "number": 4,
+                "title": "Lab Only Scope",
+                "aim": "a",
+                "description": "d",
+                "algorithm": "alg",
+                "experiment_date": "2026-07-21",
+                "lab_id": s1["lab_id"],
+            },
+        ).status_code
+        == 400
     )
-    assert shared_created.status_code == 201
-    assert shared_created.json()["lab_id"] == s1["lab_id"]
-    assert shared_created.json()["batch_id"] is None
 
     # With two active labs, omitting lab_id/batch_id -> 400
     l2 = client.post(
@@ -3728,3 +3742,78 @@ def test_slice5_admin_users_substitutes_assignment_import_progress_and_activity_
     hol = client.post("/admin/holidays", headers=adm, json={"holiday_date": "2026-12-25", "name": "Christmas"})
     assert hol.status_code == 201
     assert client.delete(f"/admin/holidays/{hol.json()['id']}", headers=adm).status_code == 204
+
+
+def test_section_scoped_experiments_same_number_and_section_record_pdf(client, monkeypatch):
+    """Faculty-created experiments belong to one section, allow same number across sections, and record PDF counts only own section."""
+    import main as main_mod
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    lab = client.post(
+        "/admin/labs",
+        headers=adm,
+        json={"code": "SECLAB", "name": "Section Scoped Lab", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
+    b_a = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "SEC-A", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
+    b_b = client.post(
+        "/admin/batches",
+        headers=adm,
+        json={"name": "SEC-B", "branch": "CSE", "year": "III", "semester": "II", "academic_year": "2026-27"},
+    ).json()
+
+    fac_a_user = client.post("/admin/users", headers=adm, json={"reg_no": "SECFAC1", "name": "Fac A", "role": "faculty", "initial_password": "FacA#Strong2026"}).json()
+    fac_b_user = client.post("/admin/users", headers=adm, json={"reg_no": "SECFAC2", "name": "Fac B", "role": "faculty", "initial_password": "FacB#Strong2026"}).json()
+    stu_a_user = client.post("/admin/users", headers=adm, json={"reg_no": "SECSTU1", "name": "Stu A", "role": "student", "initial_password": "StuA#Strong2026"}).json()
+    stu_b_user = client.post("/admin/users", headers=adm, json={"reg_no": "SECSTU2", "name": "Stu B", "role": "student", "initial_password": "StuB#Strong2026"}).json()
+
+    # Complete forced password change
+    for reg, pw in (("SECFAC1", "FacA#Strong2026"), ("SECFAC2", "FacB#Strong2026"), ("SECSTU1", "StuA#Strong2026"), ("SECSTU2", "StuB#Strong2026")):
+        tok = client.post("/login", json={"identifier": reg, "password": pw}).json()["access_token"]
+        assert client.post("/auth/change-password", headers={"Authorization": f"Bearer {tok}"}, json={"current_password": pw, "new_password": pw + "!"}).status_code == 200
+
+    fac_a = _auth_header(client, "SECFAC1", "FacA#Strong2026!")
+    fac_b = _auth_header(client, "SECFAC2", "FacB#Strong2026!")
+    stu_a = _auth_header(client, "SECSTU1", "StuA#Strong2026!")
+    stu_b = _auth_header(client, "SECSTU2", "StuB#Strong2026!")
+
+    # Assign FAC_A to both SEC-A and SEC-B; FAC_B to SEC-B only
+    client.post("/admin/assignments", headers=adm, json={"faculty_id": fac_a_user["id"], "lab_id": lab["id"], "batch_id": b_a["id"]})
+    client.post("/admin/assignments", headers=adm, json={"faculty_id": fac_a_user["id"], "lab_id": lab["id"], "batch_id": b_b["id"]})
+    client.post("/admin/assignments", headers=adm, json={"faculty_id": fac_b_user["id"], "lab_id": lab["id"], "batch_id": b_b["id"]})
+    client.post("/admin/enrollments", headers=adm, json={"student_id": stu_a_user["id"], "batch_id": b_a["id"]})
+    client.post("/admin/enrollments", headers=adm, json={"student_id": stu_b_user["id"], "batch_id": b_b["id"]})
+
+    # Multi-section faculty must specify section (batch_id)
+    assert client.post("/experiments", headers=fac_a, json={"number": 1, "title": "T", "aim": "A", "description": "D", "algorithm": "Alg", "experiment_date": "2026-12-30", "lab_id": lab["id"]}).status_code == 400
+
+    # FAC_A creates Exp 1 in SEC-A; FAC_B creates Exp 1 in SEC-B (same number allowed in different sections)
+    e_a = client.post("/experiments", headers=fac_a, json={"number": 1, "title": "Sec A Exp 1", "aim": "A", "description": "D", "algorithm": "Alg", "experiment_date": "2026-12-30", "lab_id": lab["id"], "batch_id": b_a["id"]})
+    assert e_a.status_code == 201
+    e_b1 = client.post("/experiments", headers=fac_b, json={"number": 1, "title": "Sec B Exp 1", "aim": "A", "description": "D", "algorithm": "Alg", "experiment_date": "2026-12-30", "lab_id": lab["id"], "batch_id": b_b["id"]})
+    assert e_b1.status_code == 201
+    e_b2 = client.post("/experiments", headers=fac_b, json={"number": 2, "title": "Sec B Exp 2", "aim": "A", "description": "D", "algorithm": "Alg", "experiment_date": "2026-12-30", "lab_id": lab["id"], "batch_id": b_b["id"]})
+    assert e_b2.status_code == 201
+
+    # Visibility: FAC_A sees only e_a (not FAC_B's experiments even in SEC-B); Stu A sees only e_a with lab_code
+    assert [e["id"] for e in client.get("/experiments", headers=fac_a).json()] == [e_a.json()["id"]]
+    assert {e["id"] for e in client.get("/experiments", headers=fac_b).json()} == {e_b1.json()["id"], e_b2.json()["id"]}
+    assert client.get(f"/experiments/{e_b1.json()['id']}", headers=fac_a).status_code == 403
+    stu_a_exps = client.get("/experiments", headers=stu_a).json()
+    assert [e["id"] for e in stu_a_exps] == [e_a.json()["id"]]
+    assert stu_a_exps[0]["lab_code"] == "SECLAB"
+    assert client.get(f"/experiments/{e_b1.json()['id']}", headers=stu_a).status_code == 403
+    assert [e["id"] for e in client.get("/experiments", headers=stu_b).json()] == [e_b1.json()["id"], e_b2.json()["id"]]
+
+    # Record PDF for Stu A succeeds when SEC-A's Exp 1 is approved, ignoring SEC-B's unapproved Exp 1 & 2
+    async def _fake_exec(request, user_id, code, dataset_mounts=None):
+        return {"stdout": "ok\n", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(main_mod, "_execute_via_queue", _fake_exec)
+    sub = client.post(f"/experiments/{e_a.json()['id']}/submit", headers=stu_a, json={"code": "print('ok')", "result": "ok"}).json()
+    assert client.patch(f"/submissions/{sub['id']}/review", headers=fac_a, json={"status": "approved", "comment": "ok"}).status_code == 200
+    pdf = client.get(f"/record/pdf?lab_id={lab['id']}", headers=stu_a)
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")

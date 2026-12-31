@@ -542,12 +542,18 @@ def _get_student_lab_ids(db: Session, student_id: int) -> set[int]:
 
 
 def _can_faculty_access_experiment(db: Session, faculty_id: int, exp: Experiment) -> bool:
-    """Return True if the experiment is scoped to the faculty's assigned lab/batch (or shared on their lab)."""
+    """Return True if the experiment is scoped to the faculty's assigned section and (if faculty-created) owned by them."""
     if exp.lab_id is None:
         return False
     if exp.batch_id is None:
         return exp.lab_id in _get_faculty_lab_ids(db, faculty_id)
-    return (exp.lab_id, exp.batch_id) in _get_faculty_lab_batch_pairs(db, faculty_id)
+    if (exp.lab_id, exp.batch_id) not in _get_faculty_lab_batch_pairs(db, faculty_id):
+        return False
+    if exp.created_by != faculty_id:
+        creator = db.query(User.role).filter(User.id == exp.created_by).first()
+        if creator is not None and creator[0] == "faculty":
+            return False
+    return True
 
 
 def _is_experiment_unlocked_for_student(
@@ -1838,6 +1844,7 @@ def list_experiments(
     from students and faculty until an admin assigns them to a lab and batch.
     """
     experiments = db.query(Experiment).order_by(Experiment.number.asc()).all()
+    labs_by_id = {lab.id: lab for lab in db.query(Lab).all()}
     items: list[ExperimentSummaryOut] = []
 
     if current_user.role == "student":
@@ -1855,6 +1862,7 @@ def list_experiments(
 
         for exp in visible_exps:
             sub = sub_by_exp.get(exp.id)
+            lab = labs_by_id.get(exp.lab_id) if exp.lab_id else None
             items.append(
                 ExperimentSummaryOut(
                     id=exp.id,
@@ -1865,6 +1873,8 @@ def list_experiments(
                     algorithm=exp.algorithm,
                     experiment_date=exp.experiment_date,
                     lab_id=exp.lab_id,
+                    lab_code=lab.code if lab else None,
+                    lab_name=lab.name if lab else None,
                     batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     my_status=sub.status if sub else "not_started",
@@ -1874,16 +1884,11 @@ def list_experiments(
             )
     elif current_user.role == "faculty":
         allowed_pairs = _get_faculty_lab_batch_pairs(db, current_user.id)
-        allowed_lab_ids = _get_faculty_lab_ids(db, current_user.id)
         allowed_student_ids = _get_faculty_student_ids(db, current_user.id)
         visible_exps = [
             exp
             for exp in experiments
-            if exp.lab_id is not None
-            and (
-                (exp.batch_id is None and exp.lab_id in allowed_lab_ids)
-                or (exp.batch_id is not None and (exp.lab_id, exp.batch_id) in allowed_pairs)
-            )
+            if _can_faculty_access_experiment(db, current_user.id, exp)
         ]
         visible_exp_ids = [exp.id for exp in visible_exps]
         unlock_rows = (
@@ -1931,6 +1936,7 @@ def list_experiments(
                 b_id: unlock_map.get((exp.id, b_id), True)
                 for b_id in exp_batches
             }
+            lab = labs_by_id.get(exp.lab_id) if exp.lab_id else None
             items.append(
                 ExperimentSummaryOut(
                     id=exp.id,
@@ -1941,6 +1947,8 @@ def list_experiments(
                     algorithm=exp.algorithm,
                     experiment_date=exp.experiment_date,
                     lab_id=exp.lab_id,
+                    lab_code=lab.code if lab else None,
+                    lab_name=lab.name if lab else None,
                     batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     submission_count=count,
@@ -1955,6 +1963,7 @@ def list_experiments(
                 .filter(Submission.experiment_id == exp.id)
                 .count()
             )
+            lab = labs_by_id.get(exp.lab_id) if exp.lab_id else None
             items.append(
                 ExperimentSummaryOut(
                     id=exp.id,
@@ -1965,6 +1974,8 @@ def list_experiments(
                     algorithm=exp.algorithm,
                     experiment_date=exp.experiment_date,
                     lab_id=exp.lab_id,
+                    lab_code=lab.code if lab else None,
+                    lab_name=lab.name if lab else None,
                     batch_id=exp.batch_id,
                     created_at=exp.created_at,
                     submission_count=count,
@@ -2037,14 +2048,11 @@ def create_experiment(
     faculty: User = Depends(require_faculty),
     db: Session = Depends(get_db),
 ):
-    """Create a new lab experiment scoped to an assigned (lab, batch) (faculty only)."""
+    """Create a new lab experiment scoped to one assigned section (lab, batch)."""
     active_pairs = _get_faculty_lab_batch_pairs(db, faculty.id)
-    active_labs = _get_faculty_lab_ids(db, faculty.id)
     if payload.lab_id is None and payload.batch_id is None:
         if len(active_pairs) == 1:
             resolved_lab_id, resolved_batch_id = next(iter(active_pairs))
-        elif len(active_labs) == 1:
-            resolved_lab_id, resolved_batch_id = next(iter(active_labs)), None
         elif len(active_pairs) == 0:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -2053,21 +2061,12 @@ def create_experiment(
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Multiple active assignments found; specify lab_id and batch_id",
+                detail="Multiple active sections found; specify lab_id and batch_id",
             )
-    elif payload.lab_id is not None and payload.batch_id is None:
-        # Shared across all sections of lab_id
-        resolved_lab_id, resolved_batch_id = payload.lab_id, None
-        _validate_experiment_scope(db, resolved_lab_id, None)
-        if resolved_lab_id not in active_labs:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only create experiments for your assigned labs",
-            )
-    elif payload.lab_id is None:
+    elif payload.lab_id is None or payload.batch_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide lab_id when specifying batch_id",
+            detail="Both lab_id and batch_id (section) are required",
         )
     else:
         resolved_lab_id, resolved_batch_id = payload.lab_id, payload.batch_id
@@ -2078,24 +2077,19 @@ def create_experiment(
                 detail="You can only create experiments for your assigned labs and batches",
             )
 
-    dup_query = db.query(Experiment).filter(
-        Experiment.number == payload.number,
-        Experiment.lab_id == resolved_lab_id,
-    )
-    if resolved_batch_id is None:
-        dup_query = dup_query.filter(Experiment.batch_id.is_(None))
-    else:
-        dup_query = dup_query.filter(
-            or_(
-                Experiment.batch_id == resolved_batch_id,
-                Experiment.batch_id.is_(None),
-            )
+    existing = (
+        db.query(Experiment)
+        .filter(
+            Experiment.number == payload.number,
+            Experiment.lab_id == resolved_lab_id,
+            Experiment.batch_id == resolved_batch_id,
         )
-    existing = dup_query.first()
+        .first()
+    )
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Experiment number {payload.number} already exists",
+            detail=f"Experiment number {payload.number} already exists in this section",
         )
 
     exp = Experiment(

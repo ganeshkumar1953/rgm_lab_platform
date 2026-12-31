@@ -233,6 +233,8 @@ class ExperimentSummaryOut(BaseModel):
     algorithm: str
     experiment_date: Optional[date] = None
     lab_id: Optional[int] = None
+    lab_code: Optional[str] = None
+    lab_name: Optional[str] = None
     batch_id: Optional[int] = None
     created_at: datetime
     # Student-specific fields (None for faculty)
@@ -255,6 +257,8 @@ class ExperimentDetailOut(BaseModel):
     algorithm: str
     experiment_date: Optional[date] = None
     lab_id: Optional[int] = None
+    lab_code: Optional[str] = None
+    lab_name: Optional[str] = None
     batch_id: Optional[int] = None
     created_at: datetime
     my_submission: Optional[SubmissionOut] = None
