@@ -97,6 +97,24 @@ export function runCode(token, language, code, experimentId = null) {
   });
 }
 
+/** Call POST /jobs to enqueue Python execution and get immediate queue position. */
+export function startRunJob(token, language, code, experimentId = null) {
+  const body = { language, code };
+  if (experimentId !== null) {
+    body.experiment_id = experimentId;
+  }
+  return apiRequest("/jobs", {
+    method: "POST",
+    token,
+    body,
+  });
+}
+
+/** Call GET /jobs/{job_id} to poll queued/running execution status. */
+export function fetchJobStatus(token, jobId) {
+  return apiRequest(`/jobs/${jobId}`, { token });
+}
+
 /** Call GET /student/session-status (student only). */
 export function fetchStudentSessionStatus(token) {
   return apiRequest("/student/session-status", { token });

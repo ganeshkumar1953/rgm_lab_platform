@@ -9,6 +9,7 @@ import {
   fetchStudentSessionStatus,
 } from "./api.js";
 import LabPage from "./LabPage.jsx";
+import useAutoRefresh from "./useAutoRefresh.js";
 
 const STATUS_LABELS = {
   not_started: "Not Started",
@@ -41,11 +42,13 @@ export default function StudentPage({ user, onLogout }) {
   const [pwError, setPwError] = useState("");
   const [changingPw, setChangingPw] = useState(false);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async ({ silent = false } = {}) => {
     const token = localStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    setLoading(true);
-    setError("");
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const [list, sess] = await Promise.all([
         fetchExperiments(token),
@@ -54,15 +57,17 @@ export default function StudentPage({ user, onLogout }) {
       setExperiments(list);
       if (sess) setSessionStatus(sess);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useAutoRefresh(() => loadData({ silent: true }), 5000, !selectedExperiment);
 
   // Student-only auto-logout when the active timetabled lab period ends
   useEffect(() => {

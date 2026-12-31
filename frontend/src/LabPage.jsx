@@ -5,11 +5,14 @@ import editorWorker from "monaco-editor/editor/editor.worker?worker";
 import { BrandLogo } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
+  fetchExperiment,
+  fetchJobStatus,
   fetchStudentDraft,
-  runCode,
   saveStudentDraft,
+  startRunJob,
   submitExperiment,
 } from "./api.js";
+import useAutoRefresh from "./useAutoRefresh.js";
 
 // Bundle Monaco locally with Vite so it works without external CDN access
 self.MonacoEnvironment = {
@@ -47,6 +50,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
   const [draftStatus, setDraftStatus] = useState("");
   const [draftLoaded, setDraftLoaded] = useState(false);
   const [running, setRunning] = useState(false);
+  const [runStatusText, setRunStatusText] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [output, setOutput] = useState(
     initialSub
@@ -103,6 +107,16 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
     return () => clearTimeout(timer);
   }, [code, resultText, draftLoaded, isApproved, experiment.id]);
 
+  // Auto-refresh submission status/comment every 5s without touching editor code or result
+  useAutoRefresh(async () => {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const detail = await fetchExperiment(token, experiment.id);
+    if (detail?.my_submission) {
+      setSubmission(detail.my_submission);
+    }
+  }, 5000, true);
+
   // Auto-hide the toast notification after 4 seconds
   useEffect(() => {
     if (!toast) return;
@@ -118,22 +132,41 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
     }
 
     setRunning(true);
+    setRunStatusText("Queued...");
     setRequestError("");
     setOutput(null);
 
     try {
-      const res = await runCode(token, "python", code, experiment.id);
-      setOutput(res);
-      if (res.exit_code === 0) {
-        setLastPassedCode(code);
+      let job = await startRunJob(token, "python", code, experiment.id);
+      while (job.status === "queued" || job.status === "running") {
+        if (job.status === "queued") {
+          setRunStatusText(
+            job.queue_position ? `Queued (position ${job.queue_position})...` : "Queued..."
+          );
+        } else {
+          setRunStatusText("Running...");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        job = await fetchJobStatus(token, job.job_id);
+      }
+
+      if (job.status === "completed" && job.result) {
+        setOutput(job.result);
+        if (job.result.exit_code === 0) {
+          setLastPassedCode(code);
+        } else {
+          setLastPassedCode(null);
+        }
       } else {
         setLastPassedCode(null);
+        setRequestError(job.error || "Code execution failed.");
       }
     } catch (err) {
       setLastPassedCode(null);
       setRequestError(err.message);
     } finally {
       setRunning(false);
+      setRunStatusText("");
     }
   }
 
@@ -279,7 +312,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
                 onClick={handleRun}
                 disabled={busy || isApproved}
               >
-                {running ? "Running..." : "Run"}
+                {running ? (runStatusText || "Running...") : "Run"}
               </button>
               <button
                 type="button"
@@ -326,7 +359,7 @@ export default function LabPage({ user, experiment, onBack, onLogout }) {
             </div>
 
             <div className="output-body">
-              {running && <div className="output-status">Running...</div>}
+              {running && <div className="output-status">{runStatusText || "Running..."}</div>}
               {submitting && (
                 <div className="output-status">
                   Running on server and saving submission...

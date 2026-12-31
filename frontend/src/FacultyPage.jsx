@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import PortalShell, { HeroBanner } from "./PortalShell.jsx";
+import useAutoRefresh from "./useAutoRefresh.js";
 import {
   TOKEN_KEY,
   changePassword,
@@ -80,10 +81,10 @@ export default function FacultyPage({ user, onLogout }) {
   const [pwError, setPwError] = useState("");
   const [changingPw, setChangingPw] = useState(false);
 
-  const loadAll = useCallback(async (expFilter = filterExpId) => {
+  const loadAll = useCallback(async (expFilter = filterExpId, { silent = false } = {}) => {
     const token = localStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    setError("");
+    if (!silent) setError("");
     try {
       const [secList, expList, subList, stuList, resList] = await Promise.all([
         fetchFacultySections(token).catch(() => []),
@@ -105,28 +106,45 @@ export default function FacultyPage({ user, onLogout }) {
         setSelectedLabBatch(`${secList[0].lab_id}:${secList[0].batch_id}`);
       }
 
-      const initialDates = {};
-      for (const exp of expList) {
-        initialDates[exp.id] = exp.experiment_date || "";
-      }
-      setExpDates(initialDates);
+      setExpDates((prev) => {
+        const next = silent ? { ...prev } : {};
+        for (const exp of expList) {
+          if (!silent || next[exp.id] === undefined) {
+            next[exp.id] = exp.experiment_date || "";
+          }
+        }
+        return next;
+      });
 
-      const initialComments = {};
-      const initialMarks = {};
-      for (const sub of subList) {
-        initialComments[sub.id] = sub.faculty_comment || "";
-        initialMarks[sub.id] = sub.marks ?? "";
-      }
-      setComments(initialComments);
-      setMarksMap(initialMarks);
+      setComments((prev) => {
+        const next = silent ? { ...prev } : {};
+        for (const sub of subList) {
+          if (!silent || next[sub.id] === undefined) {
+            next[sub.id] = sub.faculty_comment || "";
+          }
+        }
+        return next;
+      });
+
+      setMarksMap((prev) => {
+        const next = silent ? { ...prev } : {};
+        for (const sub of subList) {
+          if (!silent || next[sub.id] === undefined) {
+            next[sub.id] = sub.marks ?? "";
+          }
+        }
+        return next;
+      });
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     }
-  }, [filterExpId, reschedSection]);
+  }, [filterExpId, reschedSection, selectedLabBatch]);
 
   useEffect(() => {
     loadAll("");
   }, []);
+
+  useAutoRefresh(() => loadAll(filterExpId, { silent: true }), 5000, true);
 
   async function handleCreateExperiment(event) {
     event.preventDefault();

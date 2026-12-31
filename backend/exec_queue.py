@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Callable, Literal, Optional
@@ -23,6 +24,28 @@ from runner import (
 )
 
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+
+
+def _load_backend_dotenv() -> None:
+    """Load key=value pairs from backend/.env into os.environ if not already set."""
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_backend_dotenv()
 
 
 def _utc_now() -> datetime:
@@ -39,7 +62,10 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
-DEFAULT_MAX_CONCURRENT = _env_int("EXEC_MAX_CONCURRENT", 3)
+DEFAULT_MAX_CONCURRENT = _env_int(
+    "EXEC_MAX_CONCURRENT",
+    _env_int("MAX_CONCURRENT_RUNS", 6),
+)
 DEFAULT_MAX_QUEUE_SIZE = _env_int("EXEC_MAX_QUEUE_SIZE", 20)
 DEFAULT_MAX_ACTIVE_PER_USER = _env_int("EXEC_MAX_ACTIVE_PER_USER", 2)
 DEFAULT_JOB_TTL_SECONDS = _env_int("EXEC_JOB_TTL_SECONDS", 3600)

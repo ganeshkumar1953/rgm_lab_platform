@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 DOCKER_IMAGE = "rgm-lab-python:3.13"
 CONTAINER_PREFIX = "lab-run-"
 RUN_TIMEOUT_SECONDS = 15
-MAX_CONCURRENT_RUNS = 3
+MAX_CONCURRENT_RUNS = 6
 MAX_OUTPUT_BYTES = 100 * 1024  # 100 KB cap per stream (stdout / stderr)
 READ_CHUNK_BYTES = 4096
 TRUNCATED_NOTE = "\n... (output truncated at 100 KB)"
@@ -43,9 +43,6 @@ MEMORY_LIMIT = "512m"
 CPU_LIMIT = "1"
 PIDS_LIMIT = "64"
 NON_ROOT_USER = "65534:65534"  # nobody:nogroup
-
-# Allow at most 3 code-execution containers at once; others block and wait
-_run_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
 
 
 class SandboxUnavailableError(RuntimeError):

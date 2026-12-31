@@ -1765,10 +1765,90 @@ def get_queue_status(current_user: User = Depends(get_current_user)):
     return QueueStatusOut(**execution_queue.get_status_snapshot())
 
 
+_job_draft_meta: dict[str, tuple[int, int, str, str]] = {}
+
+
+def _record_draft_run_state(
+    db: Session,
+    student_id: int,
+    experiment_id: int,
+    code: str,
+    code_hash: str,
+    exit_code: int,
+) -> None:
+    now = utc_now()
+    draft = (
+        db.query(StudentDraft)
+        .filter(
+            StudentDraft.experiment_id == experiment_id,
+            StudentDraft.student_id == student_id,
+        )
+        .first()
+    )
+    if draft is None:
+        draft = StudentDraft(
+            experiment_id=experiment_id,
+            student_id=student_id,
+            code=code,
+            result="",
+            last_run_code_hash=code_hash,
+            last_run_exit_code=exit_code,
+            last_run_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(draft)
+    else:
+        draft.last_run_code_hash = code_hash
+        draft.last_run_exit_code = exit_code
+        draft.last_run_at = now
+    db.commit()
+
+
+@app.post("/jobs", response_model=JobStatusOut)
+def submit_run_job(
+    payload: RunCodeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Enqueue Python code execution and immediately return job status + queue position."""
+    if payload.experiment_id is not None and current_user.role == "student":
+        _get_accessible_experiment_for_student(db, payload.experiment_id, current_user.id)
+    dataset_mounts = _resolve_dataset_mounts(db, current_user, payload.dataset_ids)
+    try:
+        job = execution_queue.submit(
+            user_id=current_user.id,
+            code=payload.code,
+            dataset_mounts=dataset_mounts,
+        )
+    except QueueFullError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except UserConcurrencyLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    if payload.experiment_id is not None and current_user.role == "student":
+        code_hash = hashlib.sha256(payload.code.encode("utf-8")).hexdigest()
+        _job_draft_meta[job.job_id] = (current_user.id, payload.experiment_id, payload.code, code_hash)
+
+    return JobStatusOut(
+        job_id=job.job_id,
+        status=job.status,
+        queue_position=execution_queue.get_queue_position(job.job_id),
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        error=job.error,
+        result=RunCodeResponse(**job.result) if job.result is not None else None,
+    )
+
+
 @app.get("/jobs/{job_id}", response_model=JobStatusOut)
 def get_job_status(
     job_id: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """Fetch status of an execution job (owner or admin only)."""
     job = execution_queue.get_job(job_id)
@@ -1782,6 +1862,11 @@ def get_job_status(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only view your own execution jobs",
         )
+    if job.status == "completed" and job.result is not None and job.job_id in _job_draft_meta:
+        sid, exp_id, code_str, code_hash = _job_draft_meta.pop(job.job_id)
+        _record_draft_run_state(db, sid, exp_id, code_str, code_hash, job.result["exit_code"])
+    elif job.status in ("failed", "cancelled"):
+        _job_draft_meta.pop(job.job_id, None)
     return JobStatusOut(
         job_id=job.job_id,
         status=job.status,

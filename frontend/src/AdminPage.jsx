@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import PortalShell, { HeroBanner } from "./PortalShell.jsx";
+import useAutoRefresh from "./useAutoRefresh.js";
 import {
   TOKEN_KEY,
   changePassword,
@@ -106,10 +107,10 @@ export default function AdminPage({ user, onLogout }) {
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async ({ silent = false } = {}) => {
     const token = localStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    setError("");
+    if (!silent) setError("");
     try {
       const [prog, usr, lb, bt, asg, tt, hol, sub, act] = await Promise.all([
         fetchAdminProgress(token).catch(() => []),
@@ -132,13 +133,15 @@ export default function AdminPage({ user, onLogout }) {
       setSubstitutes(sub);
       setActivity(act);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     }
   }, [roleFilter]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useAutoRefresh(() => loadAll({ silent: true }), 5000, true);
 
   async function handleCreateUser(e) {
     e.preventDefault();
