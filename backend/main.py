@@ -3082,7 +3082,6 @@ def _build_student_record_pdf_response(
                     and (allowed_pairs is None or (exp.lab_id, exp.batch_id) in allowed_pairs)
                 )
             )
-            and _is_experiment_unlocked_for_student(db, student.id, exp)
         )
 
     all_rows = (
@@ -3109,7 +3108,8 @@ def _build_student_record_pdf_response(
     target_lab_id = lab_id if lab_id is not None else rows[0][1].lab_id
     rows = [(sub, exp) for sub, exp in rows if exp.lab_id == target_lab_id]
 
-    # Require ALL experiments in the target lab to be approved before record download
+    # Require ALL unlocked (or already approved) experiments in the student's section to be approved
+    approved_exp_ids = {exp.id for _, exp in rows}
     lab_exps = [
         exp
         for exp in db.query(Experiment)
@@ -3117,8 +3117,11 @@ def _build_student_record_pdf_response(
         .order_by(Experiment.number.asc())
         .all()
         if _in_scope(exp)
+        and (
+            exp.id in approved_exp_ids
+            or _is_experiment_unlocked_for_student(db, student.id, exp)
+        )
     ]
-    approved_exp_ids = {exp.id for _, exp in rows}
     if any(exp.id not in approved_exp_ids for exp in lab_exps):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

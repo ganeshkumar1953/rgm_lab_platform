@@ -3817,3 +3817,33 @@ def test_section_scoped_experiments_same_number_and_section_record_pdf(client, m
     assert client.patch(f"/submissions/{sub['id']}/review", headers=fac_a, json={"status": "approved", "comment": "ok"}).status_code == 200
     pdf = client.get(f"/record/pdf?lab_id={lab['id']}", headers=stu_a)
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+
+
+def test_approved_experiment_stays_in_record_even_if_later_locked(client, monkeypatch):
+    """Approved experiments remain included in the student's record PDF even if later locked."""
+    import main as main_mod
+
+    info = _assign_student_to_faculty(client, "24091A0501", "FAC001")
+    lab_id = info["lab"]["id"]
+    batch_id = info["batch"]["id"]
+
+    adm = _auth_header(client, "ADMIN001", "admin123")
+    fac = _auth_header(client, "FAC001", "faculty123")
+    stu = _auth_header(client, "24091A0501", "student123")
+
+    exp_id = client.get("/experiments", headers=adm).json()[0]["id"]
+    _scope_experiment(client, exp_id, lab_id, batch_id)
+    assert client.patch(f"/experiments/{exp_id}", headers=fac, json={"experiment_date": "2026-12-30"}).status_code == 200
+
+    async def _fake_exec(request, user_id, code, dataset_mounts=None):
+        return {"stdout": "ok\n", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(main_mod, "_execute_via_queue", _fake_exec)
+    sub = client.post(f"/experiments/{exp_id}/submit", headers=stu, json={"code": "print('ok')", "result": "ok"}).json()
+    assert client.patch(f"/submissions/{sub['id']}/review", headers=fac, json={"status": "approved", "comment": "ok"}).status_code == 200
+
+    # Lock the approved experiment; record PDF must still include it and succeed
+    assert client.put(f"/experiments/{exp_id}/unlock", headers=fac, json={"batch_id": batch_id, "is_unlocked": False}).status_code == 200
+    pdf = client.get(f"/record/pdf?lab_id={lab_id}", headers=stu)
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF")
