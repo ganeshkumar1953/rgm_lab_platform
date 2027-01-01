@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.login-card-surface {
+  max-width: 400px;
+  border-radius: 28px;
+  box-shadow: 0 20px 50px rgba(14, 29, 97, 0.1), 0 4px 16px rgba(14, 29, 97, 0.05);
+}
+
+.card-top-tile {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background-color: #ffffff;
+  box-shadow: 0 6px 18px rgba(14, 29, 97, 0.08);
+}
+
+.brand-title {
+  font-size: 32px;
+  line-height: 1.15;
+  letter-spacing: 0.5px;
+}
