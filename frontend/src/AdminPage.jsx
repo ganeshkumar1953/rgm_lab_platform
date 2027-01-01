@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import PortalShell, { HeroBanner } from "./PortalShell.jsx";
+import DashboardLayout from "./components/DashboardLayout.jsx";
+import { HeroBanner } from "./PortalShell.jsx";
 import useAutoRefresh from "./useAutoRefresh.js";
 import {
   TOKEN_KEY,
@@ -384,9 +385,10 @@ export default function AdminPage({ user, onLogout }) {
   const initials = (user.name || "A").slice(0, 2).toUpperCase();
 
   return (
-    <PortalShell
-      portalLabel="Admin Portal"
+    <DashboardLayout
+      pageTitle="Admin Portal"
       user={user}
+      role="admin"
       navItems={NAV_ITEMS}
       activeNav={activeNav}
       onSelectNav={(key) => { setActiveNav(key); setNotice(""); setError(""); }}
@@ -756,6 +758,6 @@ export default function AdminPage({ user, onLogout }) {
               </form>
             </section>
           )}
-    </PortalShell>
+    </DashboardLayout>
   );
 }

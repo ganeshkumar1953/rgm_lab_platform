@@ -44,7 +44,7 @@
   --inverse-on-surface: #fdf0d5;
 
   /* Typography & shapes */
-  --font-display: "Wix Madefor Display", "Instrument Sans", system-ui, sans-serif;
+  --font-display: "Montserrat", "Wix Madefor Display", "Instrument Sans", system-ui, sans-serif;
   --font-body: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "Red Hat Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius-sm: 6px;
@@ -1425,4 +1425,504 @@ input:focus,
   .dl-main {
     padding: 16px;
   }
+}
+
+/* ==========================================================================
+   Stitch Unified Portal Login & Activate / Reset Password
+   ========================================================================== */
+
+.material-symbols-outlined {
+  font-family: "Material Symbols Outlined";
+  font-weight: normal;
+  font-style: normal;
+  font-size: 20px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-block;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.st-auth-shell {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 24px 16px;
+  background: linear-gradient(
+    180deg,
+    var(--surface-container-high) 0%,
+    var(--surface) 45%,
+    var(--surface-container-lowest) 100%
+  );
+  color: var(--on-surface);
+  overflow-x: hidden;
+}
+
+.st-auth-bg {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.st-auth-bg svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.45;
+}
+
+.st-auth-cloud {
+  position: absolute;
+  border-radius: 9999px;
+  background: rgba(255, 248, 235, 0.72);
+  filter: blur(42px);
+}
+
+.st-auth-cloud-1 {
+  width: 520px;
+  height: 220px;
+  bottom: -60px;
+  left: -80px;
+}
+
+.st-auth-cloud-2 {
+  width: 600px;
+  height: 260px;
+  bottom: -80px;
+  right: -100px;
+  background: rgba(255, 248, 235, 0.85);
+}
+
+.st-auth-cloud-3 {
+  width: 420px;
+  height: 180px;
+  bottom: 40px;
+  left: 25%;
+  background: rgba(255, 243, 218, 0.65);
+}
+
+.st-auth-cloud-4 {
+  width: 340px;
+  height: 140px;
+  top: 22%;
+  right: 8%;
+  background: rgba(255, 248, 235, 0.55);
+  filter: blur(50px);
+}
+
+.st-auth-topbar {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 1200px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+}
+
+.st-auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.st-auth-brand-title {
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--primary);
+  line-height: 1.1;
+}
+
+.st-auth-brand-sub {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.st-auth-main {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 0;
+}
+
+.st-auth-card {
+  width: 100%;
+  max-width: 420px;
+  border-radius: 28px;
+  padding: 28px 28px 24px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 248, 235, 0.96) 0%,
+    rgba(255, 253, 248, 0.98) 100%
+  );
+  border: 1px solid rgba(201, 185, 155, 0.65);
+  box-shadow:
+    0 20px 50px rgba(14, 29, 97, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  backdrop-filter: blur(18px);
+}
+
+.st-auth-tile {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid rgba(201, 185, 155, 0.55);
+  box-shadow: 0 4px 12px rgba(14, 29, 97, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 14px;
+  color: var(--primary);
+}
+
+.st-auth-tile .material-symbols-outlined {
+  font-size: 26px;
+}
+
+.st-auth-heading {
+  margin: 0;
+  text-align: center;
+  font-family: var(--font-display);
+  font-size: 1.38rem;
+  font-weight: 700;
+  color: var(--primary);
+  letter-spacing: -0.015em;
+}
+
+.st-auth-subtitle {
+  margin: 6px 0 0;
+  text-align: center;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--on-surface-variant);
+}
+
+.st-role-switcher {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  margin: 18px 0 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+}
+
+.st-mode-switcher {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  padding: 4px;
+  margin: 14px 0 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+}
+
+.st-role-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.st-role-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.st-role-btn:hover:not(.st-role-btn-active) {
+  color: var(--primary);
+  background: rgba(14, 29, 97, 0.05);
+}
+
+.st-role-btn-active {
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(14, 29, 97, 0.22);
+}
+
+.st-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.st-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.st-field-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.st-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.st-input-icon {
+  position: absolute;
+  left: 12px;
+  color: var(--on-surface-variant);
+  font-size: 19px;
+  pointer-events: none;
+}
+
+.st-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px 10px 38px;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--on-surface);
+  font-family: var(--font-body);
+  font-size: 0.92rem;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.st-input-with-eye {
+  padding-right: 42px;
+}
+
+.st-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(14, 29, 97, 0.12);
+}
+
+.st-input-error {
+  border-color: var(--error);
+}
+
+.st-eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.st-eye-btn:hover {
+  background: rgba(14, 29, 97, 0.06);
+  color: var(--primary);
+}
+
+.st-field-error {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--error);
+}
+
+.st-field-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--on-surface-variant);
+  line-height: 1.4;
+}
+
+.st-otc-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.st-otc-btn {
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-container);
+  color: var(--primary);
+  font-weight: 600;
+  font-size: 0.82rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.st-otc-btn:hover:not(:disabled) {
+  background: var(--surface-container-high);
+}
+
+.st-otc-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.st-submit-btn {
+  width: 100%;
+  min-height: 46px;
+  margin-top: 2px;
+  border: none;
+  border-radius: 10px;
+  background: var(--primary);
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 6px 16px rgba(14, 29, 97, 0.22);
+  transition: background-color 140ms ease, transform 100ms ease;
+}
+
+.st-submit-btn:hover:not(:disabled) {
+  background: var(--primary-container);
+}
+
+.st-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.st-auth-links {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--outline-variant);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.st-link-btn:hover {
+  text-decoration: underline;
+}
+
+.st-back-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin-bottom: 10px;
+  color: var(--on-surface-variant);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.st-back-btn:hover {
+  color: var(--primary);
+}
+
+.st-alert {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  margin-bottom: 12px;
+}
+
+.st-alert-error {
+  background: #fdecec;
+  border: 1px solid #f4b8b8;
+  color: #9b1c1c;
+}
+
+.st-alert-success {
+  background: #ebf7ef;
+  border: 1px solid #b8dfc6;
+  color: #166534;
+}
+
+.st-alert-info {
+  background: #fff4dd;
+  border: 1px solid #e4cb96;
+  color: #5a4414;
+}
+
+.st-pw-rules {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.77rem;
+}
+
+.st-pw-rule {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--on-surface-variant);
+}
+
+.st-pw-rule-ok {
+  color: #166534;
+  font-weight: 600;
+}
+
+.st-auth-footer {
+  position: relative;
+  z-index: 1;
+  text-align: center;
+  font-size: 0.76rem;
+  color: var(--on-surface-variant);
+  padding: 8px 12px;
 }

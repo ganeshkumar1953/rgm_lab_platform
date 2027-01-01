@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import PortalShell, { HeroBanner } from "./PortalShell.jsx";
+import DashboardLayout from "./components/DashboardLayout.jsx";
+import { HeroBanner } from "./PortalShell.jsx";
 import {
   TOKEN_KEY,
   changePassword,
@@ -184,9 +185,10 @@ export default function StudentPage({ user, onLogout }) {
     .join("");
 
   return (
-    <PortalShell
-      portalLabel="Student Portal"
+    <DashboardLayout
+      pageTitle="Student Portal"
       user={user}
+      role="student"
       navItems={NAV_ITEMS}
       activeNav={activeNav}
       onSelectNav={setActiveNav}
@@ -464,6 +466,6 @@ export default function StudentPage({ user, onLogout }) {
               </div>
             </>
           )}
-    </PortalShell>
+    </DashboardLayout>
   );
 }

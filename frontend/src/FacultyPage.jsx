@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import PortalShell, { HeroBanner } from "./PortalShell.jsx";
+import DashboardLayout from "./components/DashboardLayout.jsx";
+import { HeroBanner } from "./PortalShell.jsx";
 import useAutoRefresh from "./useAutoRefresh.js";
 import {
   TOKEN_KEY,
@@ -373,9 +374,10 @@ export default function FacultyPage({ user, onLogout }) {
     .join("");
 
   return (
-    <PortalShell
-      portalLabel="Faculty Portal"
+    <DashboardLayout
+      pageTitle="Faculty Portal"
       user={user}
+      role="faculty"
       navItems={NAV_ITEMS}
       activeNav={activeNav}
       onSelectNav={(key) => { setActiveNav(key); setNotice(""); setError(""); }}
@@ -1009,6 +1011,6 @@ export default function FacultyPage({ user, onLogout }) {
               </div>
             </>
           )}
-    </PortalShell>
+    </DashboardLayout>
   );
 }

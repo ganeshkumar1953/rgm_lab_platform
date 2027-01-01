@@ -9,7 +9,6 @@ import {
   requestStudentOtc,
   resetPassword,
 } from "./api.js";
-import { BrandLogo } from "./PortalShell.jsx";
 
 // Mirrors COMMON_PASSWORDS in backend/auth_security.py
 const COMMON_PASSWORDS = new Set([
@@ -41,6 +40,32 @@ const COMMON_PASSWORDS = new Set([
   "1111111111",
   "aaaaaaaaaa",
 ]);
+
+const ROLE_TABS = [
+  { key: "student", label: "Student", icon: "school" },
+  { key: "faculty", label: "Faculty", icon: "co_present" },
+  { key: "hod", label: "HOD", icon: "admin_panel_settings" },
+  { key: "admin", label: "Admin", icon: "shield_person" },
+];
+
+const ROLE_META = {
+  student: {
+    placeholder: "e.g. 24091A0579 or 24091a0579@rgmcet.edu.in",
+    hint: "Use your registration number or @rgmcet.edu.in email.",
+  },
+  faculty: {
+    placeholder: "Faculty email, mobile number, or ID",
+    hint: "Sign in with your registered college email or mobile.",
+  },
+  hod: {
+    placeholder: "HOD email or faculty ID",
+    hint: "HOD-specific portal view is coming soon; Faculty/Admin credentials work here.",
+  },
+  admin: {
+    placeholder: "Admin ID or email",
+    hint: "Administrator sign-in for lab, roster, and schedule management.",
+  },
+};
 
 function evaluatePasswordChecks(password, confirmPassword, identifier) {
   const lowered = password.toLowerCase();
@@ -74,32 +99,8 @@ function evaluatePasswordChecks(password, confirmPassword, identifier) {
   };
 }
 
-function AuthIcon({ kind }) {
-  if (kind === "shield") {
-    return (
-      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-      </svg>
-    );
-  }
-  if (kind === "key") {
-    return (
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <circle cx="7.5" cy="15.5" r="4.5" />
-        <path d="M21 2l-9.6 9.6M15.5 7.5l3 3" />
-      </svg>
-    );
-  }
-  return (
-    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M22 10L12 5 2 10l10 5 10-5z" />
-      <path d="M6 12v5c3 3 9 3 12 0v-5" />
-    </svg>
-  );
-}
-
 export default function AuthPage({ onAuthenticated }) {
-  const [roleTab, setRoleTab] = useState("student"); // "student" | "faculty" | "admin"
+  const [roleTab, setRoleTab] = useState("student");
   const [mode, setMode] = useState("login"); // "login" | "activate" | "reset" | "force_change"
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
@@ -109,9 +110,11 @@ export default function AuthPage({ onAuthenticated }) {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendingOtc, setSendingOtc] = useState(false);
   const [otcCooldown, setOtcCooldown] = useState(0);
+  const [fieldErrors, setFieldErrors] = useState({});
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -124,6 +127,7 @@ export default function AuthPage({ onAuthenticated }) {
   function switchMode(nextMode, keepNotice = false) {
     setMode(nextMode);
     setError("");
+    setFieldErrors({});
     if (!keepNotice) {
       setNotice("");
     }
@@ -134,11 +138,13 @@ export default function AuthPage({ onAuthenticated }) {
     setNewPassword("");
     setConfirmPassword("");
     setShowPassword(false);
+    setShowConfirmPassword(false);
     setOtcCooldown(0);
   }
 
   function switchRoleTab(nextTab) {
     setRoleTab(nextTab);
+    setFieldErrors({});
     if (mode !== "login") {
       switchMode("login");
     } else {
@@ -153,6 +159,19 @@ export default function AuthPage({ onAuthenticated }) {
     event.preventDefault();
     setError("");
     setNotice("");
+
+    const nextFieldErrors = {};
+    if (!identifier.trim()) {
+      nextFieldErrors.identifier = "Enter your registration number, email, or ID.";
+    }
+    if (!password) {
+      nextFieldErrors.password = "Enter your password.";
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      return;
+    }
+    setFieldErrors({});
     setSubmitting(true);
 
     try {
@@ -164,6 +183,7 @@ export default function AuthPage({ onAuthenticated }) {
         setNewPassword("");
         setConfirmPassword("");
         setShowPassword(false);
+        setShowConfirmPassword(false);
         setMode("force_change");
         return;
       }
@@ -181,9 +201,12 @@ export default function AuthPage({ onAuthenticated }) {
 
   async function handleGenerateOtc() {
     if (!identifier.trim()) {
-      setError("Enter your student registration number or college email first.");
+      setFieldErrors({
+        identifier: "Enter your student registration number or college email first.",
+      });
       return;
     }
+    setFieldErrors({});
     setError("");
     setNotice("");
     setSendingOtc(true);
@@ -204,22 +227,27 @@ export default function AuthPage({ onAuthenticated }) {
     setError("");
     setNotice("");
 
+    const nextFieldErrors = {};
     if (!identifier.trim()) {
-      setError("Enter your registration number, college email, or faculty contact.");
-      return;
+      nextFieldErrors.identifier =
+        "Enter your registration number, college email, or faculty contact.";
     }
     if (code.trim().length < 4) {
-      setError("Enter the one-time code.");
-      return;
+      nextFieldErrors.code = "Enter the one-time code.";
     }
 
     const checks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
     if (!checks.allValid) {
       const failing = checks.items.filter((i) => !i.ok).map((i) => i.label);
-      setError(`Password requirements not met: ${failing.join("; ")}.`);
+      nextFieldErrors.newPassword = `Password requirements not met: ${failing.join("; ")}.`;
+    }
+
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
       return;
     }
 
+    setFieldErrors({});
     setSubmitting(true);
     try {
       if (mode === "activate") {
@@ -242,18 +270,23 @@ export default function AuthPage({ onAuthenticated }) {
     setError("");
     setNotice("");
 
+    const nextFieldErrors = {};
     if (!currentPassword) {
-      setError("Enter your current temporary password.");
-      return;
+      nextFieldErrors.currentPassword = "Enter your current temporary password.";
     }
 
     const checks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
     if (!checks.allValid) {
       const failing = checks.items.filter((i) => !i.ok).map((i) => i.label);
-      setError(`Password requirements not met: ${failing.join("; ")}.`);
+      nextFieldErrors.newPassword = `Password requirements not met: ${failing.join("; ")}.`;
+    }
+
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
       return;
     }
 
+    setFieldErrors({});
     setSubmitting(true);
     try {
       await changePassword(pendingToken, currentPassword, newPassword);
@@ -274,472 +307,547 @@ export default function AuthPage({ onAuthenticated }) {
   }
 
   const pwChecks = evaluatePasswordChecks(newPassword, confirmPassword, identifier);
+  const roleMeta = ROLE_META[roleTab] || ROLE_META.student;
+  const tileIcon =
+    mode === "login"
+      ? "login"
+      : mode === "force_change"
+        ? "lock_reset"
+        : "key";
 
-  function renderShell(content) {
-    return (
-      <div className="auth-page">
-        <header className="auth-topbar">
-          <div className="auth-topbar-inner">
-            <div className="auth-brand">
-              <BrandLogo />
-              <div className="auth-brand-text">
-                <h2>College Lab Platform</h2>
-                <span>Department of Computer Science &amp; Engineering</span>
-              </div>
-            </div>
-            <nav className="auth-role-tabs" aria-label="Login role">
-              {[
-                { key: "student", label: "Student Login" },
-                { key: "faculty", label: "Faculty Login" },
-                { key: "admin", label: "Admin Login" },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  type="button"
-                  className={`auth-role-tab ${roleTab === t.key && mode === "login" ? "auth-role-tab-active" : ""}`}
-                  onClick={() => switchRoleTab(t.key)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </nav>
-          </div>
-        </header>
-
-        <main className="auth-content">{content}</main>
-
-        <footer className="auth-footer">
-          <div className="auth-footer-inner">
-            <div>
-              <strong>College Lab Platform</strong>
-              <span className="sub">Department of Computer Science &amp; Engineering</span>
-            </div>
-            <div>© {new Date().getFullYear()} RGMCET. All rights reserved.</div>
-          </div>
-        </footer>
+  return (
+    <div className="st-auth-shell">
+      <div className="st-auth-bg" aria-hidden="true">
+        <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+          <circle
+            cx="720"
+            cy="450"
+            r="320"
+            fill="none"
+            stroke="#B89A5A"
+            strokeWidth="1.2"
+            strokeOpacity="0.16"
+          />
+          <circle
+            cx="720"
+            cy="450"
+            r="440"
+            fill="none"
+            stroke="#B89A5A"
+            strokeWidth="1.2"
+            strokeOpacity="0.10"
+          />
+        </svg>
+        <div className="st-auth-cloud st-auth-cloud-1" />
+        <div className="st-auth-cloud st-auth-cloud-2" />
+        <div className="st-auth-cloud st-auth-cloud-3" />
+        <div className="st-auth-cloud st-auth-cloud-4" />
       </div>
-    );
-  }
 
-  if (mode === "force_change") {
-    return renderShell(
-      <div className="auth-center-card">
-        <div className="auth-card-head">
-          <div className="auth-icon-badge"><AuthIcon kind="key" /></div>
+      <header className="st-auth-topbar">
+        <div className="st-auth-brand">
+          <img
+            src="/cse_logo.png"
+            alt="Dept. of CSE"
+            style={{ width: 34, height: 34, objectFit: "contain" }}
+          />
           <div>
-            <h1>Change Temporary Password</h1>
-            <p>Your account ({identifier}) requires a new strong password.</p>
+            <div className="st-auth-brand-title">RGMCET</div>
+            <div className="st-auth-brand-sub">Virtual Programming Lab</div>
           </div>
         </div>
+      </header>
 
-        {error && <div className="error" role="alert">{error}</div>}
-
-        <form onSubmit={handleForcePasswordChange}>
-          <div className="field">
-            <label htmlFor="force-current-pw">Current Temporary Password</label>
-            <input
-              id="force-current-pw"
-              type={showPassword ? "text" : "password"}
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              autoComplete="current-password"
-              required
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="force-new-pw">New Password</label>
-            <div className="pw-input-row">
-              <input
-                id="force-new-pw"
-                type={showPassword ? "text" : "password"}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="At least 10 characters"
-                autoComplete="new-password"
-                required
-              />
-              <button
-                type="button"
-                className="pw-toggle-btn"
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? "Hide" : "Show"}
-              </button>
-            </div>
-          </div>
-
-          <div className="field">
-            <label htmlFor="force-confirm-pw">Confirm New Password</label>
-            <input
-              id="force-confirm-pw"
-              type={showPassword ? "text" : "password"}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Re-enter new password"
-              autoComplete="new-password"
-              required
-            />
-          </div>
-
-          <ul className="pw-hints" aria-label="Password requirements">
-            {pwChecks.items.map((item) => (
-              <li
-                key={item.key}
-                className={`pw-hint-item ${item.ok ? "pw-hint-ok" : "pw-hint-pending"}`}
-              >
-                <span aria-hidden="true">{item.ok ? "✓" : "•"}</span>
-                <span>{item.label}</span>
-              </li>
-            ))}
-          </ul>
-
-          <button type="submit" className="auth-submit-btn" disabled={submitting}>
-            {submitting ? "Updating Password..." : "Update Password"}
-          </button>
-        </form>
-
-        <div className="auth-links">
-          <button type="button" className="link-btn" onClick={handleCancelForceChange}>
-            ← Cancel and return to Sign In
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (mode === "activate" || mode === "reset") {
-    const isActivate = mode === "activate";
-    return renderShell(
-      <div className="auth-center-card">
-        <div className="auth-card-head">
-          <div className="auth-icon-badge"><AuthIcon kind="key" /></div>
-          <div>
-            <h1>{isActivate ? "Activate Account" : "Reset Password"}</h1>
-            <p>
-              {isActivate
-                ? "Students: click Generate OTC to receive a 10-minute code"
-                : "Students: click Generate OTC to receive a 10-minute reset code"}
-            </p>
-          </div>
-        </div>
-
-        {notice && <div className="auth-success" role="status">{notice}</div>}
-        {error && <div className="error" role="alert">{error}</div>}
-
-        <form onSubmit={handleCodePasswordSubmit}>
-          <div className="field">
-            <label htmlFor="code-identifier">
-              Registration No. / College Email / Faculty Contact
-            </label>
-            <div className="pw-input-row">
-              <input
-                id="code-identifier"
-                type="text"
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="e.g. 24091A0579 or 24091A0579@rgmcet.edu.in"
-                autoComplete="username"
-                required
-              />
-              <button
-                type="button"
-                className="pw-toggle-btn"
-                onClick={handleGenerateOtc}
-                disabled={sendingOtc || otcCooldown > 0}
-                title="Send a 10-minute OTC to <reg_no>@rgmcet.edu.in"
-              >
-                {sendingOtc
-                  ? "Sending..."
-                  : otcCooldown > 0
-                    ? `Resend (${otcCooldown}s)`
-                    : "Generate OTC"}
-              </button>
-            </div>
-            <div className="field-hint">
-              Student OTCs are emailed only to &lt;reg_no&gt;@rgmcet.edu.in (10 min, 5 tries).
-            </div>
-          </div>
-
-          <div className="field">
-            <label htmlFor="one-time-code">
-              {isActivate ? "One-Time Activation Code" : "One-Time Reset Code"}
-            </label>
-            <input
-              id="one-time-code"
-              type="text"
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              placeholder="e.g. ABCD-EFGH-JKLM"
-              autoComplete="one-time-code"
-              required
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="new-password">New Password</label>
-            <div className="pw-input-row">
-              <input
-                id="new-password"
-                type={showPassword ? "text" : "password"}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="At least 10 characters"
-                autoComplete="new-password"
-                required
-              />
-              <button
-                type="button"
-                className="pw-toggle-btn"
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? "Hide" : "Show"}
-              </button>
-            </div>
-          </div>
-
-          <div className="field">
-            <label htmlFor="confirm-password">Confirm New Password</label>
-            <input
-              id="confirm-password"
-              type={showPassword ? "text" : "password"}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Re-enter new password"
-              autoComplete="new-password"
-              required
-            />
-          </div>
-
-          <ul className="pw-hints" aria-label="Password requirements">
-            {pwChecks.items.map((item) => (
-              <li
-                key={item.key}
-                className={`pw-hint-item ${item.ok ? "pw-hint-ok" : "pw-hint-pending"}`}
-              >
-                <span aria-hidden="true">{item.ok ? "✓" : "•"}</span>
-                <span>{item.label}</span>
-              </li>
-            ))}
-          </ul>
-
-          <button type="submit" className="auth-submit-btn" disabled={submitting}>
-            {submitting
-              ? isActivate
-                ? "Activating..."
-                : "Resetting..."
-              : isActivate
-                ? "Activate Account"
-                : "Reset Password"}
-          </button>
-        </form>
-
-        <div className="auth-links">
-          <button type="button" className="link-btn" onClick={() => switchMode("login")}>
-            ← Back to Sign In
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // Faculty & Admin centered login cards
-  if (roleTab === "faculty" || roleTab === "admin") {
-    const isAdmin = roleTab === "admin";
-    return renderShell(
-      <div className="auth-center-card">
-        <div className="auth-card-head">
-          <div className="auth-icon-badge">
-            <AuthIcon kind={isAdmin ? "shield" : "cap"} />
-          </div>
-          <div>
-            <h1>{isAdmin ? "Administrator Login" : "Faculty Portal Login"}</h1>
-            <p>
-              {isAdmin
-                ? "Authorized College Coordinators Only"
-                : "Authorized RGMCET CSE Faculty Members Only"}
-            </p>
-          </div>
-        </div>
-
-        {notice && <div className="auth-success" role="status">{notice}</div>}
-        {error && <div className="error" role="alert">{error}</div>}
-
-        <form onSubmit={handleLogin}>
-          <div className="field">
-            <label htmlFor="auth-identifier">
-              {isAdmin ? "Username or Email" : "Faculty Username"}
-            </label>
-            <input
-              id="auth-identifier"
-              type="text"
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
-              placeholder={
-                isAdmin ? "e.g. ADMIN001" : "e.g., mskreddy@rgmcet.edu.in"
+      <main className="st-auth-main">
+        <section className="st-auth-card">
+          {mode !== "login" && (
+            <button
+              type="button"
+              className="st-back-btn"
+              onClick={
+                mode === "force_change"
+                  ? handleCancelForceChange
+                  : () => switchMode("login")
               }
-              autoComplete="username"
-              required
-            />
+            >
+              <span className="material-symbols-outlined">arrow_back</span>
+              Back to Sign In
+            </button>
+          )}
+
+          <div className="st-auth-tile" aria-hidden="true">
+            <span className="material-symbols-outlined">{tileIcon}</span>
           </div>
 
-          <div className="field">
-            <div className="auth-label-row">
-              <label htmlFor="auth-password">Password</label>
-              {!isAdmin && (
+          {mode === "login" && (
+            <>
+              <h1 className="st-auth-heading">Sign in to Virtual Lab</h1>
+              <p className="st-auth-subtitle">
+                Rajeev Gandhi Memorial College of Engineering &amp; Technology
+              </p>
+
+              <div className="st-role-switcher" role="tablist" aria-label="Portal role">
+                {ROLE_TABS.map((t) => (
+                  <button
+                    key={t.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={roleTab === t.key}
+                    className={`st-role-btn ${roleTab === t.key ? "st-role-btn-active" : ""}`}
+                    onClick={() => switchRoleTab(t.key)}
+                  >
+                    <span className="material-symbols-outlined">{t.icon}</span>
+                    <span>{t.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {roleTab === "hod" && (
+                <div className="st-alert st-alert-info" role="status">
+                  HOD dashboard view is scheduled in a later batch. If you have Faculty
+                  or Admin credentials, you can still sign in below.
+                </div>
+              )}
+              {error && (
+                <div className="st-alert st-alert-error" role="alert">
+                  {error}
+                </div>
+              )}
+              {notice && (
+                <div className="st-alert st-alert-success" role="status">
+                  {notice}
+                </div>
+              )}
+
+              <form onSubmit={handleLogin} className="st-auth-form" noValidate>
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="login-identifier">
+                    Registration No. / Email / ID
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      person
+                    </span>
+                    <input
+                      id="login-identifier"
+                      className={`st-input ${fieldErrors.identifier ? "st-input-error" : ""}`}
+                      type="text"
+                      value={identifier}
+                      onChange={(e) => setIdentifier(e.target.value)}
+                      placeholder={roleMeta.placeholder}
+                      autoComplete="username"
+                    />
+                  </div>
+                  {fieldErrors.identifier ? (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.identifier}
+                    </p>
+                  ) : (
+                    <p className="st-field-hint">{roleMeta.hint}</p>
+                  )}
+                </div>
+
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="login-password">
+                    Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      lock
+                    </span>
+                    <input
+                      id="login-password"
+                      className={`st-input st-input-with-eye ${fieldErrors.password ? "st-input-error" : ""}`}
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      autoComplete="current-password"
+                    />
+                    <button
+                      type="button"
+                      className="st-eye-btn"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      <span className="material-symbols-outlined">
+                        {showPassword ? "visibility_off" : "visibility"}
+                      </span>
+                    </button>
+                  </div>
+                  {fieldErrors.password && (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.password}
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  className="st-submit-btn"
+                  disabled={submitting}
+                >
+                  <span>{submitting ? "Signing in..." : "Sign In"}</span>
+                  <span className="material-symbols-outlined">arrow_forward</span>
+                </button>
+              </form>
+
+              <div className="st-auth-links">
                 <button
                   type="button"
-                  className="link-btn"
+                  className="st-link-btn"
+                  onClick={() => switchMode("activate")}
+                >
+                  Activate Account
+                </button>
+                <button
+                  type="button"
+                  className="st-link-btn"
                   onClick={() => switchMode("reset")}
                 >
-                  Forgot password?
+                  Forgot Password?
                 </button>
-              )}
-            </div>
-            <div className="pw-input-row">
-              <input
-                id="auth-password"
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  isAdmin ? "Enter administrator password" : "Enter your faculty password"
-                }
-                autoComplete="current-password"
-                required
-              />
-              <button
-                type="button"
-                className="pw-toggle-btn"
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? "Hide" : "Show"}
-              </button>
-            </div>
-            {!isAdmin && (
-              <div className="field-hint">
-                First-time users will be prompted to set a personal password after signing in.
               </div>
-            )}
-          </div>
+            </>
+          )}
 
-          <button type="submit" className="auth-submit-btn" disabled={submitting}>
-            {submitting
-              ? "Signing in..."
-              : isAdmin
-                ? "Sign In as Administrator →"
-                : "Sign In to Faculty Portal →"}
-          </button>
-        </form>
+          {(mode === "activate" || mode === "reset") && (
+            <>
+              <h1 className="st-auth-heading">
+                {mode === "activate" ? "Activate Account" : "Reset Password"}
+              </h1>
+              <p className="st-auth-subtitle">
+                Students: click Generate OTC to receive a 10-minute code at your
+                @rgmcet.edu.in email.
+              </p>
 
-        <div className="auth-links">
-          <button type="button" className="link-btn" onClick={() => switchRoleTab("student")}>
-            ← Back to Student Login
-          </button>
-        </div>
-      </div>
-    );
-  }
+              <div className="st-mode-switcher" role="tablist" aria-label="Account action">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "activate"}
+                  className={`st-role-btn ${mode === "activate" ? "st-role-btn-active" : ""}`}
+                  onClick={() => switchMode("activate")}
+                >
+                  <span className="material-symbols-outlined">how_to_reg</span>
+                  <span>Activate</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "reset"}
+                  className={`st-role-btn ${mode === "reset" ? "st-role-btn-active" : ""}`}
+                  onClick={() => switchMode("reset")}
+                >
+                  <span className="material-symbols-outlined">lock_reset</span>
+                  <span>Reset Password</span>
+                </button>
+              </div>
 
-  // Default: Student Login split card matching student_login.png
-  return renderShell(
-    <div className="auth-split-card">
-      <section className="auth-split-left">
-        <span className="auth-pill">Official College Academic Portal</span>
-        <h1>College Lab Platform</h1>
-        <p>
-          Write, execute, and submit Python lab programs in an isolated sandbox,
-          track faculty approvals, and download your official lab record PDF.
-        </p>
-        <div className="auth-callout">
-          <strong>First-Time Student Activation</strong>
-          <p style={{ margin: 0, fontSize: "0.94rem" }}>
-            Use your Registration Number (e.g. <code>24091A0579</code>) or college
-            email (<code>24091a0579@rgmcet.edu.in</code>) to request a one-time
-            activation code and set your password.
-          </p>
-        </div>
-      </section>
+              {error && (
+                <div className="st-alert st-alert-error" role="alert">
+                  {error}
+                </div>
+              )}
+              {notice && (
+                <div className="st-alert st-alert-success" role="status">
+                  {notice}
+                </div>
+              )}
 
-      <section className="auth-split-right">
-        <h1 className="auth-form-title">Student Login</h1>
-        <p className="auth-form-sub">
-          Enter your college registration number or college email and password to continue.
-        </p>
+              <form onSubmit={handleCodePasswordSubmit} className="st-auth-form" noValidate>
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="code-identifier">
+                    Registration No. / College Email / Contact
+                  </label>
+                  <div className="st-otc-row">
+                    <div className="st-input-wrap">
+                      <span className="material-symbols-outlined st-input-icon">
+                        badge
+                      </span>
+                      <input
+                        id="code-identifier"
+                        className={`st-input ${fieldErrors.identifier ? "st-input-error" : ""}`}
+                        type="text"
+                        value={identifier}
+                        onChange={(e) => setIdentifier(e.target.value)}
+                        placeholder="e.g. 24091A0579"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="st-otc-btn"
+                      disabled={sendingOtc || otcCooldown > 0}
+                      onClick={handleGenerateOtc}
+                    >
+                      {sendingOtc
+                        ? "Sending..."
+                        : otcCooldown > 0
+                          ? `Resend (${otcCooldown}s)`
+                          : "Generate OTC"}
+                    </button>
+                  </div>
+                  {fieldErrors.identifier ? (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.identifier}
+                    </p>
+                  ) : (
+                    <p className="st-field-hint">
+                      Student OTCs go only to &lt;reg_no&gt;@rgmcet.edu.in (10 min, 5 tries).
+                    </p>
+                  )}
+                </div>
 
-        {notice && <div className="auth-success" role="status">{notice}</div>}
-        {error && <div className="error" role="alert">{error}</div>}
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="one-time-code">
+                    {mode === "activate"
+                      ? "One-Time Activation Code"
+                      : "One-Time Reset Code"}
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      pin
+                    </span>
+                    <input
+                      id="one-time-code"
+                      className={`st-input ${fieldErrors.code ? "st-input-error" : ""}`}
+                      type="text"
+                      value={code}
+                      onChange={(e) => setCode(e.target.value)}
+                      placeholder="e.g. ABCD-EFGH-JKLM"
+                    />
+                  </div>
+                  {fieldErrors.code && (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.code}
+                    </p>
+                  )}
+                </div>
 
-        <form onSubmit={handleLogin}>
-          <div className="field">
-            <label htmlFor="auth-identifier">
-              User ID (College Registration Number)
-            </label>
-            <input
-              id="auth-identifier"
-              type="text"
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="e.g., 24091A0579 or 24091a0579@rgmcet.edu.in"
-              autoComplete="username"
-              required
-            />
-          </div>
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="new-password">
+                    New Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      lock
+                    </span>
+                    <input
+                      id="new-password"
+                      className={`st-input st-input-with-eye ${fieldErrors.newPassword ? "st-input-error" : ""}`}
+                      type={showPassword ? "text" : "password"}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="At least 10 characters"
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      className="st-eye-btn"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      <span className="material-symbols-outlined">
+                        {showPassword ? "visibility_off" : "visibility"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
 
-          <div className="field">
-            <div className="auth-label-row">
-              <label htmlFor="auth-password">Password</label>
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => switchMode("reset")}
-              >
-                Forgot password?
-              </button>
-            </div>
-            <div className="pw-input-row">
-              <input
-                id="auth-password"
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter your password"
-                autoComplete="current-password"
-                required
-              />
-              <button
-                type="button"
-                className="pw-toggle-btn"
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? "Hide" : "Show"}
-              </button>
-            </div>
-          </div>
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="confirm-password">
+                    Confirm New Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      lock
+                    </span>
+                    <input
+                      id="confirm-password"
+                      className="st-input st-input-with-eye"
+                      type={showConfirmPassword ? "text" : "password"}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      className="st-eye-btn"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      aria-label={showConfirmPassword ? "Hide password" : "Show password"}
+                    >
+                      <span className="material-symbols-outlined">
+                        {showConfirmPassword ? "visibility_off" : "visibility"}
+                      </span>
+                    </button>
+                  </div>
+                  {fieldErrors.newPassword && (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.newPassword}
+                    </p>
+                  )}
+                </div>
 
-          <button type="submit" className="auth-submit-btn" disabled={submitting}>
-            {submitting ? "Signing in..." : "Sign In to Portal →"}
-          </button>
-        </form>
+                <ul className="st-pw-rules" aria-label="Password requirements">
+                  {pwChecks.items.map((item) => (
+                    <li
+                      key={item.key}
+                      className={`st-pw-rule ${item.ok ? "st-pw-rule-ok" : ""}`}
+                    >
+                      <span>{item.ok ? "✓" : "•"}</span>
+                      <span>{item.label}</span>
+                    </li>
+                  ))}
+                </ul>
 
-        <div className="auth-links">
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => switchMode("activate")}
-          >
-            First time? Activate account with one-time code
-          </button>
-          <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap", justifyContent: "center" }}>
-            <button type="button" className="link-btn" onClick={() => switchRoleTab("faculty")}>
-              Faculty Login →
-            </button>
-            <button type="button" className="link-btn" onClick={() => switchRoleTab("admin")}>
-              Admin Login →
-            </button>
-          </div>
-        </div>
-      </section>
+                <button
+                  type="submit"
+                  className="st-submit-btn"
+                  disabled={submitting}
+                >
+                  {submitting
+                    ? "Submitting..."
+                    : mode === "activate"
+                      ? "Activate Account"
+                      : "Reset Password"}
+                </button>
+              </form>
+            </>
+          )}
+
+          {mode === "force_change" && (
+            <>
+              <h1 className="st-auth-heading">Change Temporary Password</h1>
+              <p className="st-auth-subtitle">
+                Your account ({identifier.trim()}) has a temporary password. Set a new
+                strong password to continue.
+              </p>
+
+              {error && (
+                <div className="st-alert st-alert-error" role="alert">
+                  {error}
+                </div>
+              )}
+
+              <form onSubmit={handleForcePasswordChange} className="st-auth-form" noValidate>
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="current-temp-password">
+                    Current Temporary Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      key
+                    </span>
+                    <input
+                      id="current-temp-password"
+                      className={`st-input ${fieldErrors.currentPassword ? "st-input-error" : ""}`}
+                      type="password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      autoComplete="current-password"
+                    />
+                  </div>
+                  {fieldErrors.currentPassword && (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.currentPassword}
+                    </p>
+                  )}
+                </div>
+
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="force-new-password">
+                    New Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      lock
+                    </span>
+                    <input
+                      id="force-new-password"
+                      className={`st-input st-input-with-eye ${fieldErrors.newPassword ? "st-input-error" : ""}`}
+                      type={showPassword ? "text" : "password"}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="At least 10 characters"
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      className="st-eye-btn"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      <span className="material-symbols-outlined">
+                        {showPassword ? "visibility_off" : "visibility"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="st-field">
+                  <label className="st-field-label" htmlFor="force-confirm-password">
+                    Confirm New Password
+                  </label>
+                  <div className="st-input-wrap">
+                    <span className="material-symbols-outlined st-input-icon">
+                      lock
+                    </span>
+                    <input
+                      id="force-confirm-password"
+                      className="st-input st-input-with-eye"
+                      type={showConfirmPassword ? "text" : "password"}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      className="st-eye-btn"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      aria-label={showConfirmPassword ? "Hide password" : "Show password"}
+                    >
+                      <span className="material-symbols-outlined">
+                        {showConfirmPassword ? "visibility_off" : "visibility"}
+                      </span>
+                    </button>
+                  </div>
+                  {fieldErrors.newPassword && (
+                    <p className="st-field-error" role="alert">
+                      {fieldErrors.newPassword}
+                    </p>
+                  )}
+                </div>
+
+                <ul className="st-pw-rules" aria-label="Password requirements">
+                  {pwChecks.items.map((item) => (
+                    <li
+                      key={item.key}
+                      className={`st-pw-rule ${item.ok ? "st-pw-rule-ok" : ""}`}
+                    >
+                      <span>{item.ok ? "✓" : "•"}</span>
+                      <span>{item.label}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                <button
+                  type="submit"
+                  className="st-submit-btn"
+                  disabled={submitting}
+                >
+                  {submitting ? "Updating Password..." : "Update Password"}
+                </button>
+              </form>
+            </>
+          )}
+        </section>
+      </main>
+
+      <footer className="st-auth-footer">
+        Rajeev Gandhi Memorial College of Engineering &amp; Technology · Autonomous · Nandyal · © {new Date().getFullYear()}
+      </footer>
     </div>
   );
 }
